@@ -23,8 +23,9 @@ It is not affiliated with or endorsed by the title's developer or publisher. Lic
   - `VICTORY_PIPELINE_WAIT_BACKLOG=64` (`7260fc1`, `pipeline/make.rs`) — stops blocking up to `VICTORY_PIPELINE_WAIT_MS` on unseen pipelines when >64 are queued.
   - `VICTORY_MEMORY_FRESH=1` (`6bf9b09`, `memory.rs`, `shadow.rs`) & `VICTORY_MEMORY_ARENAS_AHEAD=1` (`745c59b`, `memory.rs`) — marks fresh arenas/directory as already taken at page 1 and prepares the next arena on a background thread.
   - `VICTORY_FILES_BUFFERED=1` (`755115e`, `files.rs`) — enables OS file caching on synchronous read-only package opens.
-- **Controller Input & Telemetry:**
+- **Controller Input, 1080p Series S Tuning & Telemetry:**
   - `025abd3` (`VICTORY_DUALSENSE`, `dualsense.rs`, `gameinput.rs`) — native USB and Bluetooth HID support for PlayStation 5 **DualSense** and **DualSense Edge** controllers (input only; XInput slots are checked first).
+  - End-to-end 1080p Series S defaults in `scripts\play-nvidia.ps1`: `VICTORY_DISPLAY_MODE=1920x1080` (avoids 4K UI plane rendering), `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536` (frees ~1.5 GB of 8 GB VRAM for streamed textures), and 1:1 `ui.Load` fast path in `compose.rs`.
   - Live per-interval telemetry (`telemetry.rs`: `run-<pid>.jsonl` + `run-<pid>-shaders.json`), enabled by default for `diag` runs in `scripts\play-nvidia.ps1`.
 
 ## Measured Progression (RTX 3070 8 GB, i7-10700K, 32 GB RAM, Windows 10 19045)
@@ -39,6 +40,7 @@ Measured in `diag` builds (`--features diagnostics`) with Series S profile and O
 | `run-23108` | + Idle List Trim (`VICTORY_LIMIT_IDLE_LIST_TRIM=1`) | `92.66s` / `1901` | `21.55` / `82.7 ms` / `115 ms` | `13.44` / `130.8 ms` / `216 ms` | `12.48 FPS` (`80.14 ms` avg, `99.03 ms` p95) |
 | `run-26768` | + PR #18 Top 3 (`SEND_COPIED_FIND`, `STAGING_NO_ZERO`, `WAIT_BACKLOG`) | `206.54s` / `3384` | `16.86` / `71.0 ms` / `95 ms` | `12.30` / `84.4 ms` / `117 ms` | `13.49 FPS` (`74.14 ms` avg, `95.06 ms` p95) |
 | `run-30500` | + PR #18 Secondary (`MEMORY_FRESH`, `ARENAS_AHEAD`, `FILES_BUFFERED`) | `94.93s` / `1575` | `18.34` / `154.3 ms` / `434 ms` | `13.05` / `81.7 ms` / `190 ms` | `14.64–14.66 FPS` (`68.21–68.31 ms` avg, `92.04–93.77 ms` p95) |
+| `run-13752` | + Series S 1080p End-to-End (`DISPLAY_MODE`, `TARGETS_MB=1536`, 1:1 `compose`) | `84.98s` / `1370` | `20.87` / `312.8 ms` / `565 ms` | `13.72` / `604.4 ms` / `1167 ms` *(incl. 56s load stall)* | `15.90 FPS` (`62.89 ms` avg, `76.91 ms` p95, `0` dropped at 165k draws) |
 
 - Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
 

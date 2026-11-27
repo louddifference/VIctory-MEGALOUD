@@ -85,6 +85,12 @@ if ($Quality) {
 # The render scale is the rendered height over the output height (Series S 1080, Series X 2160).
 $outHeight = if ($SeriesX) { 2160 } else { 1080 }
 $console = if ($SeriesX) { 'X' } else { 'S' }
+if (-not $SeriesX) {
+    # End-to-end 1080p on Series S: report 1920x1080 to DXGI so the UI plane isn't rendered at 4K,
+    # and keep 1536 MiB (not 4K's 3072 MiB) reserved for targets on 8 GB cards.
+    $settings.VICTORY_DISPLAY_MODE = '1920x1080'
+    $settings.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536'
+}
 if ($Resolution) {
     if ([int]$Resolution -gt $outHeight) {
         Write-Host "Series $console outputs ${outHeight}p: ${Resolution}p is above it."

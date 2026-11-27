@@ -24,7 +24,7 @@ const SLOTS: u32 = 16;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(SRV(t0, numDescriptors=2), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { uint w; uint h; uint premultiplied; };
+cbuffer Size : register(b0) { uint w; uint h; uint flags; };
 Texture2D<float4> game : register(t0);
 Texture2D<float4> ui : register(t1);
 RWTexture2D<float4> outp : register(u0);
@@ -33,10 +33,11 @@ SamplerState linear_clamp : register(s0);
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
-    float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     float4 g = game.Load(int3(id.xy, 0));
-    float4 u = ui.SampleLevel(linear_clamp, uv, 0);
-    float3 c = premultiplied != 0 ? g.rgb * (1.0 - u.a) + u.rgb : lerp(g.rgb, u.rgb, u.a);
+    float4 u = (flags & 2) != 0
+        ? ui.Load(int3(id.xy, 0))
+        : ui.SampleLevel(linear_clamp, (float2(id.xy) + 0.5) / float2(w, h), 0);
+    float3 c = (flags & 1) != 0 ? g.rgb * (1.0 - u.a) + u.rgb : lerp(g.rgb, u.rgb, u.a);
     outp[id.xy] = float4(c, 1.0);
 }
 "#;
@@ -223,7 +224,8 @@ pub(crate) fn record(
         before.push(t(ui, ui_state, read));
         after.push(t(ui, read, ui_state));
     }
-    let constants: [u32; 3] = [w as u32, h, u32::from(premultiplied())];
+    let exact_size = ud.Width == w && ud.Height == h;
+    let constants: [u32; 3] = [w as u32, h, u32::from(premultiplied()) | (u32::from(exact_size) << 1)];
     // SAFETY: an open list (the present's); slots of our heap; live
     // resources and objects (the pass's own live as long as the process,
     // the texture is kept by the present's list).
