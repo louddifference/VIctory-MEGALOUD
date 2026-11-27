@@ -244,10 +244,10 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and the frame it was parked on.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle<T = crate::host::HostList>(T, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -264,14 +264,72 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
-/// The most host lists kept idle (128 were too few: flights land several at
-/// a time, so lists were thrown away and others made in the same frame, with
-/// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep
-/// between them (a list keeps scratch chunks over a reset only while lists
-/// do not share them, `VICTORY_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (512, 256 << 20);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListDecayPolicy {
+    pub max_idle_lists: usize,
+    pub max_idle_bytes: u64,
+    pub decay_frames: u64,
+    pub high_water_scratch_bytes: u64,
+}
+
+#[cfg(windows)]
+pub fn parse_list_pool_mb(env_val: Option<&str>, limited_ram: bool) -> u64 {
+    match env_val.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb) => mb.clamp(32, 512),
+        None => if limited_ram { 128 } else { 256 },
+    }
+}
+
+#[cfg(windows)]
+pub fn parse_list_decay_frames(env_val: Option<&str>) -> u64 {
+    match env_val.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(frames) => frames.clamp(60, 600),
+        None => 180,
+    }
+}
+
+#[cfg(windows)]
+pub fn should_decay_idle_list(
+    parked_frame: u64,
+    current_frame: u64,
+    scratch_bytes: u64,
+    policy: ListDecayPolicy,
+    pressured: bool,
+) -> bool {
+    let effective_decay = if pressured {
+        (policy.decay_frames / 3).max(30)
+    } else {
+        policy.decay_frames
+    };
+    if current_frame.saturating_sub(parked_frame) >= effective_decay {
+        return true;
+    }
+    if pressured
+        && scratch_bytes >= policy.high_water_scratch_bytes
+        && current_frame > parked_frame
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn list_decay_policy() -> ListDecayPolicy {
+    let pool_mb = parse_list_pool_mb(
+        std::env::var("VICTORY_LIST_POOL_MB").ok().as_deref(),
+        false,
+    );
+    let decay_frames = parse_list_decay_frames(
+        std::env::var("VICTORY_LIST_DECAY_FRAMES").ok().as_deref(),
+    );
+    ListDecayPolicy {
+        max_idle_lists: 512,
+        max_idle_bytes: pool_mb << 20,
+        decay_frames,
+        high_water_scratch_bytes: 4 << 20,
+    }
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -288,13 +346,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
-            idle.1 -= bytes;
+        if let Some(Idle(_, bytes, _)) = &taken {
+            idle.1 = idle.1.saturating_sub(*bytes);
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -308,11 +366,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let policy = list_decay_policy();
+    let frame = crate::frame::current();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i)
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= policy.max_idle_lists
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -320,11 +382,114 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0.len() < policy.max_idle_lists && idle.1 + bytes <= policy.max_idle_bytes {
+            idle.0.push(Idle(host, bytes, frame));
             idle.1 += bytes;
         }
     }
+}
+
+/// VICTORY_LIMIT_IDLE_LIST_TRIM=1 limits routine destruction to four host lists per frame.
+#[cfg(windows)]
+pub(crate) fn limited_idle_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIMIT_IDLE_LIST_TRIM").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+struct IdleTrimBudget {
+    last_frame: Option<u64>,
+    pending: bool,
+}
+
+#[cfg(windows)]
+impl IdleTrimBudget {
+    fn due(&self, frame: u64, urgent: bool) -> bool {
+        self.pending && (self.last_frame != Some(frame) || urgent)
+    }
+
+    fn limit(&mut self, frame: u64, urgent: bool) -> usize {
+        let already_ran = self.last_frame.replace(frame) == Some(frame);
+        if urgent {
+            usize::MAX
+        } else if already_ran {
+            // A new periodic sweep landed on a frame whose allowance was used.
+            self.pending = true;
+            0
+        } else {
+            4
+        }
+    }
+}
+
+#[cfg(windows)]
+static IDLE_TRIM: std::sync::Mutex<IdleTrimBudget> =
+    std::sync::Mutex::new(IdleTrimBudget { last_frame: None, pending: false });
+
+#[cfg(windows)]
+pub(crate) fn idle_trim_due(frame: u64, urgent: bool) -> bool {
+    let budget = IDLE_TRIM.lock().unwrap_or_else(|e| e.into_inner());
+    budget.due(frame, urgent)
+}
+
+/// Deferred candidates stay in the reusable pool and retain their byte charge.
+/// Recheck the live pool each time because a title thread can reuse them between frames.
+#[cfg(windows)]
+fn take_idle_lists<T>(
+    pool: &mut (Vec<Idle<T>>, u64),
+    frame: u64,
+    policy: ListDecayPolicy,
+    pressured: bool,
+    limit: usize,
+) -> (Vec<Idle<T>>, bool) {
+    let (lists, bytes) = pool;
+    let decayed = |e: &Idle<T>| should_decay_idle_list(e.2, frame, e.1, policy, pressured);
+    let mut removed: Vec<_> = lists.extract_if(.., |e| decayed(e)).take(limit).collect();
+    *bytes -= removed.iter().map(|e| e.1).sum::<u64>();
+    let (cap_lists, cap_bytes) = if pressured {
+        (32, 32 << 20)
+    } else {
+        (policy.max_idle_lists, policy.max_idle_bytes)
+    };
+    while removed.len() < limit && (lists.len() > cap_lists || *bytes > cap_bytes) {
+        let idx = if pressured {
+            lists.iter().enumerate()
+                .min_by_key(|(_, e)| (e.2, std::cmp::Reverse(e.1)))
+                .expect("a nonempty idle pool above its cap").0
+        } else {
+            0
+        };
+        let entry = lists.remove(idx);
+        *bytes -= entry.1;
+        removed.push(entry);
+    }
+    let more = removed.len() == limit
+        && (lists.len() > cap_lists || *bytes > cap_bytes || lists.iter().any(decayed));
+    (removed, more)
+}
+
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists(current_frame: u64, pressured: bool, urgent: bool) {
+    let limited = limited_idle_trim();
+    let limit = if limited {
+        IDLE_TRIM.lock().unwrap_or_else(|e| e.into_inner()).limit(current_frame, urgent)
+    } else {
+        usize::MAX
+    };
+    if limit == 0 {
+        return;
+    }
+    let policy = list_decay_policy();
+    let (to_drop, more) = {
+        let mut pool = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        take_idle_lists(&mut pool, current_frame, policy, pressured || (limited && urgent), limit)
+    };
+    // Calls are serialized by Host::submit. Keep both pool and budget locks
+    // out of the potentially slow D3D12 releases.
+    if limited {
+        IDLE_TRIM.lock().unwrap_or_else(|e| e.into_inner()).pending = more;
+    }
+    drop(to_drop);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -2415,6 +2580,74 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    const TRIM_POLICY: ListDecayPolicy = ListDecayPolicy {
+        max_idle_lists: 192,
+        max_idle_bytes: 128 << 20,
+        decay_frames: 180,
+        high_water_scratch_bytes: 4 << 20,
+    };
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_trim_resumes_on_later_frames_and_rechecks_reused_lists() {
+        let mut pool = ((0..10).map(|id| Idle(id, 1, 0)).collect(), 10);
+        let mut budget = IdleTrimBudget { last_frame: None, pending: false };
+        let (dropped, more) = take_idle_lists(&mut pool, 200, TRIM_POLICY, false, budget.limit(200, false));
+        assert_eq!(dropped.len(), 4);
+        budget.pending = more;
+        assert_eq!(pool.1, 6);
+        assert!(!budget.due(200, false));
+        assert_eq!(budget.limit(200, false), 0);
+        assert!(budget.due(201, false));
+
+        // One deferred list was reused and parked again. It is now too young to trim.
+        let Idle(id, bytes, _) = pool.0.pop().unwrap();
+        pool.0.push(Idle(id, bytes, 201));
+        let (dropped, more) = take_idle_lists(&mut pool, 201, TRIM_POLICY, false, budget.limit(201, false));
+        assert_eq!(dropped.len(), 4);
+        assert!(more);
+        let (dropped, more) = take_idle_lists(&mut pool, 202, TRIM_POLICY, false, budget.limit(202, false));
+        assert_eq!(dropped.len(), 1);
+        assert!(!more);
+        assert_eq!((pool.0.len(), pool.0[0].0, pool.1), (1, id, bytes));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_trim_critical_pressure_overrides_an_exhausted_frame_budget() {
+        let mut pool = ((0..40).map(|id| Idle(id, 1, 99)).collect(), 40);
+        let mut budget = IdleTrimBudget { last_frame: None, pending: false };
+        let (first, more) = take_idle_lists(&mut pool, 100, TRIM_POLICY, true, budget.limit(100, false));
+        assert_eq!(first.len(), 4);
+        budget.pending = more;
+        assert!(budget.due(100, true));
+        // More newly idle lists can arrive before the next safe submission.
+        pool.0.extend((40..48).map(|id| Idle(id, 1, 100)));
+        pool.1 += 8;
+        let (rest, more) = take_idle_lists(&mut pool, 100, TRIM_POLICY, true, budget.limit(100, true));
+        assert_eq!(rest.len(), 12);
+        assert!(!more);
+        assert_eq!((pool.0.len(), pool.1), (32, 32));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_trim_pressure_reaches_the_byte_cap_oldest_then_heaviest() {
+        let mib = 1 << 20;
+        let mut pool = (vec![Idle(0, 20 * mib, 101), Idle(1, 14 * mib, 100), Idle(2, 16 * mib, 100)], 50 * mib);
+        // Keep entries young and under the high-water mark to isolate the capacity rule.
+        let policy = ListDecayPolicy { high_water_scratch_bytes: u64::MAX, ..TRIM_POLICY };
+        let (first, more) = take_idle_lists(&mut pool, 101, policy, true, 1);
+        assert_eq!(first[0].0, 2);
+        assert!(more);
+        assert_eq!(pool.1, 34 * mib);
+        let (second, more) = take_idle_lists(&mut pool, 102, policy, true, 1);
+        assert_eq!(second[0].0, 1);
+        assert!(!more);
+        assert_eq!(pool.1, 20 * mib);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
