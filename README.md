@@ -1,4 +1,81 @@
-# Victory NVIDIA Megafork
+# NVIDIA-MEGALOUD-3070 (8 GB NVIDIA / OptiScaler + POLSKAGUROM + PR #18 Fork)
+
+A fork of [rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork) (itself built on [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), [fxceless/victory-fork](https://github.com/fxceless/victory-fork), and [Marvisak/VIctory](https://github.com/Marvisak/VIctory)) tuned for **8 GB NVIDIA GPUs** (tested on RTX 3070 8 GB, i7-10700K, 32 GB RAM, Windows 10 22H2 build 19045). The upstream `victory-nvidia-megafork` README follows below.
+
+**This repository contains no game files, code, or assets.** You need your own copy of the title.
+It is not affiliated with or endorsed by the title's developer or publisher. Licensed GPL-3.0-or-later.
+
+[AI / Developer Handoff Guide (HANDOFF.md)](HANDOFF.md) · [Agent Setup Guide](AGENTS.md) · [Build & Run (Quick Start)](#build-and-run-quick-start) · [NVIDIA Testing Guide](NVIDIA-TESTING.md) · [Credits](#credits)
+
+## What's Added on Top of `rorodev6/victory-nvidia-megafork`
+
+- **OptiScaler / FidelityFX Upscaling & Shader Fixes:**
+  - FidelityFX DX12 upscaler bridge (`fidelityfx.rs`, `crates/victory-gpu/src/external.rs`, `object.rs`, `list.rs`, `list/thin.rs`, `resource.rs`, `draw.rs`, `victory-hle/src/modules/mod.rs`) enabling **OptiScaler** (`DLSS`, `XeSS`, or `FSR 3.1`) via `-OptiScaler`.
+  - HDR / shader `NaN`/`Inf` sanitizer (`VICTORY_NAN_SCRUB=1` in `emit/lower.rs`).
+  - `VICTORY_TEXTURE_MAX_DIM=1024`, `VICTORY_SMART_COPY_BACK=1` (`smart_back.rs`), `VICTORY_REFRESH_STAMP=1` (`stamp.rs`), and `VICTORY_SLEEP_SPIN=32`.
+- **POLSKAGUROM Ports (Guard, Journal, Idle List Trim):**
+  - `VICTORY_PORT_GUARD=1` (`watch.rs`, `host.rs`).
+  - `VICTORY_PORT_JOURNAL=1` (`port_journal.rs`, `descriptor.rs`, `host.rs`, `queue/behind.rs`, `watch.rs`).
+  - `VICTORY_LIMIT_IDLE_LIST_TRIM=1` (`list.rs`, `host.rs`) — spreads routine idle command-list releases to 4 host lists per frame (uncapped only under critical VRAM pressure).
+- **`trustno1-coder/VIctory-NVIDIA` PR #18 Streaming & CPU Optimizations:**
+  - `VICTORY_SEND_COPIED_FIND=1` (`029d7ef`, `shadow.rs`) — `BTreeMap` start-address lookup for title buffer copies instead of scanning all carded copies.
+  - `VICTORY_STAGING_NO_ZERO=1` (`f194396`, `pool.rs`, `texture.rs`, `texture/ahead.rs`) — skips CPU zero-filling reused texture staging pieces when detiling covers every byte read.
+  - `VICTORY_PIPELINE_WAIT_BACKLOG=64` (`7260fc1`, `pipeline/make.rs`) — stops blocking up to `VICTORY_PIPELINE_WAIT_MS` on unseen pipelines when >64 are queued.
+  - `VICTORY_MEMORY_FRESH=1` (`6bf9b09`, `memory.rs`, `shadow.rs`) & `VICTORY_MEMORY_ARENAS_AHEAD=1` (`745c59b`, `memory.rs`) — marks fresh arenas/directory as already taken at page 1 and prepares the next arena on a background thread.
+  - `VICTORY_FILES_BUFFERED=1` (`755115e`, `files.rs`) — enables OS file caching on synchronous read-only package opens.
+- **Controller Input & Telemetry:**
+  - `025abd3` (`VICTORY_DUALSENSE`, `dualsense.rs`, `gameinput.rs`) — native USB and Bluetooth HID support for PlayStation 5 **DualSense** and **DualSense Edge** controllers (input only; XInput slots are checked first).
+  - Live per-interval telemetry (`telemetry.rs`: `run-<pid>.jsonl` + `run-<pid>-shaders.json`), enabled by default for `diag` runs in `scripts\play-nvidia.ps1`.
+
+## Measured Progression (RTX 3070 8 GB, i7-10700K, 32 GB RAM, Windows 10 19045)
+
+Measured in `diag` builds (`--features diagnostics`) with Series S profile and OptiScaler DLSS (`VICTORY_TELEMETRY=1`):
+
+| Run | Configuration | Duration / Frames | Overall AvgFPS / AvgMs / P95 | In-World (>55s) AvgFPS / AvgMs / P95 | Settled / Final Interval |
+| --- | --- | --- | --- | --- | --- |
+| `run-10584` | Baseline (`megafork` + OptiScaler DLSS) | `103.23s` / `1934` | `20.16` / `71.9 ms` / `98 ms` | `10.86` / `110.7 ms` / `152 ms` | `11.12–12.63 FPS` |
+| `run-26884` | + Guard (`VICTORY_PORT_GUARD=1`) | `136.39s` / `2344` | `18.28` / `75.7 ms` / `117 ms` | `11.43` / `101.7 ms` / `170 ms` | `12.49–13.24 FPS` (`90.65–99.92 ms` p95) |
+| `run-28804` | + Guard + Journal (`VICTORY_PORT_JOURNAL=1`) | `291.42s` / `4511` | `15.81` / `71.8 ms` / `91 ms` | `13.12` / `79.3 ms` / `103 ms` | `15.47 FPS` (`64.64 ms` avg, `77.91 ms` p95) |
+| `run-23108` | + Idle List Trim (`VICTORY_LIMIT_IDLE_LIST_TRIM=1`) | `92.66s` / `1901` | `21.55` / `82.7 ms` / `115 ms` | `13.44` / `130.8 ms` / `216 ms` | `12.48 FPS` (`80.14 ms` avg, `99.03 ms` p95) |
+| `run-26768` | + PR #18 Top 3 (`SEND_COPIED_FIND`, `STAGING_NO_ZERO`, `WAIT_BACKLOG`) | `206.54s` / `3384` | `16.86` / `71.0 ms` / `95 ms` | `12.30` / `84.4 ms` / `117 ms` | `13.49 FPS` (`74.14 ms` avg, `95.06 ms` p95) |
+| `run-30500` | + PR #18 Secondary (`MEMORY_FRESH`, `ARENAS_AHEAD`, `FILES_BUFFERED`) | `94.93s` / `1575` | `18.34` / `154.3 ms` / `434 ms` | `13.05` / `81.7 ms` / `190 ms` | `14.64–14.66 FPS` (`68.21–68.31 ms` avg, `92.04–93.77 ms` p95) |
+
+- Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
+
+## Build and Run (Quick Start)
+
+You need [Rust](https://rustup.rs) and Visual Studio C++ Build Tools (with Windows SDK). Set your external game path in `victory.toml` (`Copy-Item .\victory.example.toml .\victory.toml`) before running. See [HANDOFF.md](HANDOFF.md) for full agent/developer setup and telemetry instructions.
+
+1. **Install Windows 10 Agility SDK (once; optional on Windows 11):**
+   ```powershell
+   cargo xtask agility
+   ```
+
+2. **Build `diag` (with telemetry) and/or `release`:**
+   ```powershell
+   cargo build --profile diag --features diagnostics --locked -p victory
+   cargo build --release --locked -p victory
+   ```
+   *(For `--release` on Windows 10, copy `target\diag\D3D12\` next to `target\release\victory.exe`.)*
+
+3. **Pre-translate shaders & warm known pipelines (strongly recommended before first launch):**
+   ```powershell
+   .\target\release\victory.exe shaders
+   .\target\release\victory.exe warm
+   ```
+
+4. **Launch (Series S + OptiScaler DLSS):**
+   ```powershell
+   # Diagnostics build (writes telemetry automatically to %LOCALAPPDATA%\victory\cache\telemetry\)
+   .\scripts\play-nvidia.ps1 -Exe "F:\Games\YourTitle\game_scarlett_master.exe" -OptiScaler "C:\path\to\OptiScaler"
+
+   # Release build
+   .\scripts\play-nvidia.ps1 -Exe "F:\Games\YourTitle\game_scarlett_master.exe" -OptiScaler "C:\path\to\OptiScaler" -Build release
+   ```
+
+---
+
+# Victory NVIDIA Megafork (Upstream Baseline)
 
 Victory NVIDIA Megafork is an experimental Windows compatibility layer for user-supplied Xbox Series X|S titles. It starts from trustno1-coder's NVIDIA tuning and adds the shared pipeline recovery fix and the Windows 10 Direct3D 12 runtime setup. The retained performance measurements come from the upstream NVIDIA branch.
 
@@ -45,7 +122,7 @@ above):
 - [zm0kiemedia/Neptune_VI](https://github.com/zm0kiemedia/Neptune_VI) (formerly
   vicecitybaby).
 - [xcl-dev/xcl](https://github.com/xcl-dev/xcl), another layer for the same
-  title, read for how the title behaves there.
+  title, read for how the same title behaves there.
 
 Full credits, with what each person contributed, are at the end of this README.
 
@@ -78,7 +155,9 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
    title upscales with AMD FidelityFX (FSR), whose compute programs cannot be
    translated here, so that step drew nothing. A patch makes the title use its
    own temporal upscaler on every profile. It is not a quality setting in
-   itself, but Series S needs it for a scale below 1.
+   itself, but Series S needs it for a scale below 1. (Note: when using
+   `-OptiScaler`, `play-nvidia.ps1` turns `VICTORY_OWN_UPSCALER=0` and omits
+   `VICTORY_RENDER_SCALE` so OptiScaler intercepts the FidelityFX DX12 path.)
 4. **Ray walks end at the root** (`VICTORY_BVH_MISS=1`). The part of the title
    that builds its ray-tracing structures is off, so their nodes are stale.
    Instead of walking stale nodes, every box and triangle test is a miss. That
@@ -88,139 +167,38 @@ RTX 5070 12 GB with a Ryzen 7 9800X3D, in the prologue:
 ### Settings that make it faster without changing the picture
 
 5. **Memory compares on the card** (`VICTORY_CARD_BUFFERS_MIN_MB=1`,
-   `VICTORY_CARD_BUFFERS_MB=1536`). Once the settings above had cut the GPU's
-   work, the CPU was the limit: every frame it compared about 190 MB of title
-   memory to find what the title had changed. These move the compares of copies
-   of 1 MiB or more to the graphics card. Copying back fell from about 27 to
-   10 ms a frame, and the frame rate doubled (11 to 21.8 fps).
-6. **Wait for new shaders** (`VICTORY_PIPELINE_WAIT_MS=10000`). Draws wait for
+   `VICTORY_CARD_BUFFERS_MB=1024`). Once the settings above had cut the GPU's
+   work, the CPU was the limit: every frame it compared title memory to find
+   what the title had changed. These move the compares of copies of 1 MiB or
+   more to the graphics card (`1024` MB fits 8 GB cards without pushing textures
+   over PCIe).
+6. **Wait for new shaders** (`VICTORY_PIPELINE_WAIT_MS=5000`). Draws wait for
    a pipeline still being made instead of being skipped: nothing is missing,
    with a short hitch the first time a place is seen.
 7. **NVIDIA Smooth Motion** (by default in `play-nvidia.ps1`). The script
    starts a copy of the build named `victory_sm.exe`; with Smooth Motion turned
    on for that exe in the NVIDIA App, the driver inserts a generated frame
-   between real ones, so motion looks about twice as smooth. The title still
-   runs at the real rate underneath, so controls respond at about 20 fps.
+   between real ones, so motion looks about twice as smooth.
 
 ### Code changes (what makes it work on NVIDIA at all)
 
-8. **No more skipped draws on NVIDIA** (`VICTORY_DYNAMIC_SLOTS=524288`,
+8. **No more skipped draws on NVIDIA** (`VICTORY_DYNAMIC_SLOTS=720896`,
    `crates/victory-gpu/src/descriptor/host.rs`). NVIDIA caps the shader-visible
-   view heap at 1,000,000 views, below the 1,245,184 the title asks for. The
-   pool of dynamic descriptor slots (2^18) then ran out, and 1,100-4,800
-   descriptor tables a frame were refused, each one a dropped draw: the screen
-   rarely updated and the character jumped from place to place. The pool can
-   now take up to half the heap: 0-33 refused a frame.
+   view heap at 1,000,000 views, below the 1,245,184 the title asks for.
 9. **Series S interface plane** (`VICTORY_COMPOSE=1`,
-   `crates/victory-gpu/src/compose.rs`, `host.rs`, `queue.rs`). A Series S
-   title presents two planes: the game (1080p) and the interface (4K). Only the
-   first was shown, so menus, loading screens and subtitles were black until
-   gameplay. One compute pass now lays the interface over the game before it
-   is shown. Ported from fxceless/victory-gta6 pull request 1189 (Tissma95),
-   without its FSR stand-in (the own upscaler is used instead).
+   `crates/victory-gpu/src/compose.rs`, `host.rs`, `queue.rs`). A compute pass
+   lays the 4K interface plane over the 1080p game plane before presenting.
 10. **Title patches** (`crates/victory-loader/src/hooks.rs`, `lib.rs`,
-    `windows.rs`): render scale, own upscaler, and `VICTORY_NO_WATCHDOG`
-    (keeps the title's watchdog from ending a slow frame), taken from the
-    victory-perf patches.
+    `windows.rs`): render scale, own upscaler, and `VICTORY_NO_WATCHDOG`.
 11. **Ray walks end at the root** (`crates/victory-shader/src/emit/intersect.rs`,
-    `crates/victory-gpu/src/shader_cache.rs`): the `VICTORY_BVH_MISS` switch, made
-    part of the shader cache key so translated shaders with and without it are
-    kept apart.
-12. **`scripts/play-nvidia.ps1`**: the launcher with all of this list.
+    `crates/victory-gpu/src/shader_cache.rs`).
+12. **`scripts/play-nvidia.ps1`**: the launcher with all default tuning.
 13. **Faces move** (`crates/victory-shader/src/emit/halves.rs`, `lower.rs`,
-    `crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`). Faces are driven by
-    a network of compute programs whose numbers travel as 16-bit values through
-    integer views; they were read as floats and came back as zeros on NVIDIA, so
-    no face moved. They now move as integers. Ported from fxceless/victory-fork
-    pull request 927 (tippythetaidum).
-
+    `crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`).
 14. **Ray tracing mostly off** (`scripts/rt_off_hashes.txt`, used by
     `play-nvidia.ps1` through `VICTORY_SKIP_PIPELINES`; `-RayTracing` keeps the
-    passes). The title's ray-tracing structure builder cannot run on NVIDIA (its
-    64-lane programs are refused; Marvisak/VIctory pull request 2311), so every
-    ray misses. The passes that turn those misses into light made rooms go white
-    and hazy depending on the view angle. The 1,000 `CS_RaytracingResolve` and
-    34 traced-shadow shaders are skipped. The screen-probe and visibility traces
-    keep running: skipping them too (all 1,052 shaders of fxceless pull request
-    465's rule) left their outputs as garbage, rainbow glitter everywhere. Needs
-    the `diag` build (the skip list is a diagnostics switch).
+    passes). Skips the 1,000 `CS_RaytracingResolve` and 34 traced-shadow shaders.
 15. **The intro video no longer flickers** (`crates/victory-gpu/src/texture.rs`).
-    The movie's planes (linear, one-level R8 textures in a ring of three) were
-    written by the decoder through another view of the same memory, judged
-    clean when the frame was recorded, and copied a list late: frames from the
-    ring showed out of order. Video planes now always record their copy.
-
-### Settings
-
-The default set of `play-nvidia.ps1` is the speed set (about 18-22 fps on the
-RTX 5070). `-Quality` trades about 7 fps for fewer of the first two faults
-below.
-
-| Fault | Cause | Fix |
-|---|---|---|
-| Stretched bodies that jump | The relay's second stage and card steps hand skinned meshes back before they are done (avatarmanz issue 13; fxceless issue 89 on an RTX 5070) | `-Quality`: `VICTORY_RELAY=1`, `VICTORY_CARD_STEPS=0` |
-| Rainbow, pixelated skin | A texture refresh that does not wait for the runtime's remapping fills its upload from pages not there yet | `-Quality`: `VICTORY_TEXTURE_NO_WAIT=0` |
-| Some views far too bright | Without rays the light probes keep the sky's light indoors, and the fog takes it too | Always: `VICTORY_AMBIENT_AIR=1.5` (fog at most 1.5 times the light around), `VICTORY_AMBIENT_MOST=2` (new, `ambient.rs`; was a fixed 4) |
-| The picture stops until you look away | A pipeline that takes longer than the wait was waited for again in every frame it was in view | Always: each pipeline is waited for once at most (`VICTORY_PIPELINE_WAIT_ONCE`, on; `pipeline/make.rs`; the problem of fxceless issue 1181) |
-| Black blobs on faces and in the air | A NaN that a shader writes is spread by blur and the temporal upscaler | Always: `VICTORY_NAN_SCRUB=1` (new, `emit/lower.rs`): colours and image stores with NaN become 0; NaN in the fog volume is cleared too |
-
-Known faults left: the common room by its sunlit windows still goes beige and
-hazy (sky light in the fog); smearing when the camera moves fast at half scale
-(the title's own temporal upscaler); two orange glows on some corridor walls.
-Render scale 1.0 on Series S has not been tested.
-
-Also in, off by default:
-
-- `VICTORY_CONSTANT_MARKS=1`, a port of fxceless pull request 1216
-  (GamingRipperDoc): a slot picked from the heap is read as a constant buffer
-  only if it holds one (else a texture's descriptor was read as one, in the
-  meshlet culling passes).
-- `VICTORY_TARGET_VARIANTS=1`, a port of fxceless a35c557393: a pipeline is made
-  again for the render target formats bound at the draw.
-- F9 frame capture (`capture.rs`): with `VICTORY_CAPTURE=<folder>` and
-  `VICTORY_DUMP_TARGETS=1`, F9 saves the next frame's picture, its commands and
-  every 2D target.
-- `VICTORY_ADAPTER=<part of a card's name, or #index>` (`host.rs`): the card to
-  run on when there is more than one (`play-nvidia.ps1 -Adapter`).
-
----
-
-A fork of [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX),
-itself a fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility
-layer that runs an Xbox Series title natively on Windows from files the user
-supplies. That fork is tuned for an AMD RX 7900 XTX. This one makes it **draw
-everything on NVIDIA cards and run fastest there**, using the Series S profile.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
-
-## Where it stands (2026-11-25)
-
-Tested on one machine only: Windows 11, AMD Ryzen 7 9800X3D, 64 GB RAM,
-GeForce RTX 5070 12 GB, the Series S profile at half render scale
-(`scripts\play-nvidia.ps1`).
-
-| | |
-|---|---|
-| Prologue, indoors | about 20-22 fps on average, 24-31 fps in lighter places |
-| Device losses | none in the measured runs |
-| Menus, loading screens, subtitles | shown (they were black on Series S before) |
-| First time a place is seen | slow for a moment while its shaders are made |
-
-On the same card the fork's own settings skipped thousands of draws a frame
-(the picture jumped and rarely updated), and the Series X profile at full scale
-ran at about 6 fps.
-
-What is known to be wrong:
-
-- The picture is softer than Series X: half render scale, upscaled by the
-  title's own upscaler.
-- Rooms with little direct light can be dark: ray walks end at the root while
-  the title's structure builder is off (`VICTORY_BVH_MISS`).
-- Everything listed in the 7900 XTX fork's README still applies (flicker of far
-  plants outdoors, textures appearing late while the title streams, a stutter on
-  the first run with a new driver or build).
 
 ## Requirements
 
@@ -228,33 +206,6 @@ What is known to be wrong:
 - An x64 CPU with AVX2 and a Direct3D 12 GPU with Shader Model 6.6 and mesh shader support. Use a current driver that supports your GPU and Windows version.
 - Rust via rustup, the MSVC C++ build tools, and a Windows SDK. Cargo selects the Rust version pinned by the repository.
 - Your own title files in a folder outside the clone. Keep local configuration, game files, generated shader caches, and saves out of Git.
-
-## How to run it
-
-Set your paths in the local `victory.toml` before launching.
-
-```powershell
-git clone https://github.com/rorodev6/victory-nvidia-megafork.git
-Set-Location victory-nvidia-megafork
-Copy-Item .\victory.example.toml .\victory.toml
-```
-
-On Windows 10, follow the [SDK setup](#windows-10-setup) first. From the root of the clone:
-
-```powershell
-cargo build --locked --profile diag -p victory --features diagnostics
-.\scripts\play-nvidia.ps1 -Exe 'D:\Games\Example\game.exe' -Quality -Resolution 720 -NoSmoothMotion
-```
-
-| Preset or switch | What it changes |
-| --- | --- |
-| `-Quality` | Keeps texture synchronization and uses conservative relay settings. Start here if faces or geometry look wrong. |
-| Default | Series S at 540p internal resolution, upscaled to 1080p. Faster submission settings can introduce visual glitches. |
-| `-SeriesX` | Raises the output to 4K and defaults to 1080p internal rendering. The upstream tests reported lower frame rates. |
-| `-NoSmoothMotion` | Launches `victory.exe` directly. Use it to measure rendered FPS or to isolate driver frame generation. |
-| `-Adapter` | Selects a GPU by name or index. Check the adapter reported in the runtime log. |
-
-By default the launcher copies the build to `victory_sm.exe` beside the original. NVIDIA Smooth Motion uses a profile for this executable on supported GPU, driver, and OS combinations. It generates display frames between rendered frames. Record those separately from rendered FPS. Both executables use the same adjacent `D3D12` folder.
 
 ## Windows 10 setup
 
@@ -268,168 +219,29 @@ cargo build --locked --profile diag -p victory --features diagnostics
 .\target\diag\victory.exe config
 ```
 
-`cargo xtask agility` downloads `Microsoft.Direct3D.D3D12` 1.620.2 from NuGet, checks its SHA-512, and extracts the x64 DLLs into `target\diag\D3D12\` and the corresponding `debug` and `release` folders. It requires an internet connection on the first run. The DLLs stay in the build directory. No administrator access is needed.
-
-Check that `victory.exe config` reports `app-local SDK 620` and shows the path to `D3D12Core.dll`. If you move the executable, move its `D3D12` folder with it. An existing executable needs a rebuild after installing the SDK. On Windows 11 the SDK step is optional. If the DLL disappears from a build directory, rebuild before starting the executable from that directory again.
-
-The Agility SDK build path has been checked on Windows 11. In-game validation on Windows 10 is pending. The Agility SDK still requires GPU and driver support for the features above.
-
-The implementation comes from [rorodev6/victory](https://github.com/rorodev6/victory/commit/bdd68c2), based on [domints' Agility SDK change](https://github.com/fxceless/victory-fork/pull/402).
-
-## Tuning the NVIDIA build
-
-
-### Picking a resolution
-
-There is one script per console and resolution in `scripts\`. Each one runs
-`play-nvidia.ps1` with `-Resolution` set, and takes the same `-Exe` path and
-other switches:
-
-```powershell
-scripts\play-S-720p.ps1 -Exe <path of your copy's executable>
-scripts\play-X-1080p.ps1 -Exe <path of your copy's executable> -Quality
-```
-
-The resolution is the height the 3D world is drawn at. The title's own
-upscaler then stretches it to the console's output, and menus, the HUD and
-subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
-3840x2160, so the same height is a different render scale on each:
-
-| Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
-|---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | **crashes at start** (the title stops at a breakpoint; also reported on an RTX 2080) |
-| `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet |
-| `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
-| `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
-| `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
-| `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
-| `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
-| `play-X-720p.ps1` | Series X | 1280x720 | 0.333 | not yet |
-| `play-X-540p.ps1` | Series X | 960x540 | 0.25 | not yet |
-| `play-X-480p.ps1` | Series X | 853x480 | 0.222 | not yet |
-
-What to expect:
-
-- **Lower is faster, up to a point.** On this machine the frame time is mostly
-  the CPU preparing the GPU's work (about 33 ms a frame on Series S), not the
-  GPU drawing pixels. Going below 540p saves GPU time, but the frame rate stops
-  rising once the CPU is the limit.
-- **Series S is much faster than Series X at the same resolution.** The console
-  profile changes far more than resolution: the title picks the smaller
-  console's level of detail, effects and memory budgets. `play-S-540p` and
-  `play-X-540p` draw the same number of pixels, but the Series X one does
-  more work for each frame.
-- **Lower is softer and smears more.** The title's temporal upscaler rebuilds
-  detail from earlier frames. At low resolutions and low frame rates, fast
-  camera moves (driving, turning quickly) leave visible trails.
-- **Series S at 1080p (render scale 1.0) does not work yet.** The title stops
-  at a breakpoint as soon as it starts, on a 12 GB card too, so it is not video
-  memory. Use 720p or lower on Series S.
-- Series S cannot go above 1080p: its output is 1080p, and the script says so
-  and stops if asked for more.
-- **16 GB PCs: turned on for you, best with resizable BAR enabled.**
-  On the tested 16 GB PC with an RTX 3060, shared GPU memory approached its
-  limit about a minute into the world (`0x8007000E`, then a driver fault).
-  The 3072 MiB cap from [PR #6](https://github.com/trustno1-coder/VIctory-NVIDIA/pull/6)
-  let eligible title memory windows use CPU-mapped VRAM while the card had room.
-  The launcher sets it by itself on PCs with under 24 GB of RAM (Windows lets
-  the card share half the RAM) and leaves it off on larger ones. Pass a cap in
-  MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
-  `-WindowsBarMB 0` disables it, and `-More @{VICTORY_WINDOWS_BAR_MB='...'}`
-  takes precedence.
-
-### More than one card, and other cards
-
-On a PC with two cards, `-Adapter` picks one by part of its name or its index
-(`-Adapter 5060`, `-Adapter '#1'`); it sets `VICTORY_ADAPTER`, and the log says
-which card the game is on. Without it the game uses Windows' default card, the
-one the main display is on.
-
-Measured on the same PC (Ryzen 7 9800X3D), same build and settings
-(`play-S-540p`, the default), one run each in the prison prologue:
-
-| Card | Slot it sits in | fps | Preparing a frame (CPU) | On the GPU |
-|---|---|---|---|---|
-| RTX 5070 12 GB | PCIe 5.0 x16, drives the display | 19.3 | 34 ms | 4.6 ms |
-| RTX 5060 Ti 16 GB | PCIe 4.0 x4, no display attached | 14.9 | 50 ms | 5.4 ms |
-
-The GPU work itself is close; the gap is in preparing frames, mostly copies of
-title memory to and from the card. This layer moves tens of MB a frame, so the
-link to the card matters: the 5060 Ti here has about an eighth of the 5070's
-bandwidth, and its finished frames are also copied to the 5070 to be shown.
-In a full-speed slot with the display on it, a 5060 Ti should land closer to
-the 5070. Neither run lost the device; both refused the same 7 programs.
-
-`-Resolution` works on `play-nvidia.ps1` itself too
-(`-Resolution 720 -SeriesX`), and `-More @{VICTORY_RENDER_SCALE='0.6'}` still
-sets any scale from 0.2 to 1.0.
-
-Before the first run, ahead of time (both can be stopped and go on later):
-
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
-
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+`cargo xtask agility` downloads `Microsoft.Direct3D.D3D12` 1.620.2 from NuGet, checks its SHA-512, and extracts the x64 DLLs into `target\diag\D3D12\` and the corresponding `debug` and `release` folders. Check that `victory.exe config` reports `app-local SDK 620` and shows the path to `D3D12Core.dll`. If you move the executable (or copy `victory_sm.exe` into an OptiScaler directory), keep the adjacent `D3D12` folder with it (note `scripts\play-nvidia.ps1` automatically copies `D3D12\` when staging `OptiScaler`).
 
 ## Troubleshooting and benchmark reports
 
 | Symptom | What to check |
 | --- | --- |
-| Shader Model 6.5 or `D3D12_ERROR_INVALID_REDIST` | Run the SDK setup and check `victory.exe config`. Keep the `D3D12` folder next to both executables and verify Shader Model 6.6 support in your driver. |
-| Black loading screens or missing faces | Start with `-Quality -Resolution 720 -NoSmoothMotion` on Series S. Record where the issue begins and whether it repeats with a warm cache. |
-| Brief stalls on entering a new scene | Pipeline creation can delay a draw on first use. Compare a second run with the same settings, driver, and cache. |
-| Falling FPS, high VRAM, or `0x8007000E` | Check the adapter, dedicated and shared GPU memory, and the RAM guidance [above](#picking-a-resolution). Compare the same scene at a lower internal resolution. |
+| Shader Model 6.5 or `D3D12_ERROR_INVALID_REDIST` | Run `cargo xtask agility` and check `victory.exe config`. Keep the `D3D12` folder next to both `victory.exe` and `victory_sm.exe`. |
+| Black world with `-OptiScaler` | Never force `VICTORY_OWN_UPSCALER=1` or `VICTORY_RENDER_SCALE` alongside `-OptiScaler` / `VICTORY_FSR_DLL`. |
+| No `run-<pid>.jsonl` telemetry in `diag` | Make sure the binary was built with `--features diagnostics` (not just `--profile diag`). |
+| Brief stalls on entering a new scene | Run `.\target\release\victory.exe warm` after sessions with `VICTORY_PIPELINE_BOOK=1`, and increase NVIDIA Control Panel *Shader Cache Size* (`10 GB` / `Unlimited`). |
+| Falling FPS, high VRAM, or `0x8007000E` | Keep `VICTORY_CARD_BUFFERS_MB=1024`, `VICTORY_TEXTURE_MAX_DIM=1024`, and `VICTORY_PORT_GUARD=1` / `VICTORY_PORT_JOURNAL=1` active. |
 
-Use `.\target\diag\victory.exe config` to see the resolved file paths. Cache and saves use separate directories (by default `%LOCALAPPDATA%\victory\cache` and `%LOCALAPPDATA%\victory\data`). Set `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` to paths outside the clone to give each build its own cache and saves.
-
-For a reproducible report, include the Windows build, CPU, GPU, driver, RAM, commit, profile, internal and output resolution, and cache state. Capture the same close-up and city route in each build. Count rendering defects, peak VRAM, median and p95 frame times, and any device loss. Measure with `-NoSmoothMotion` first. See the [NVIDIA testing guide](NVIDIA-TESTING.md).
-
-
-## What is different here
-
-This fork's own changes are listed at the top of this README. Everything the
-7900 XTX fork added is kept: translation of list calls on threads
-of ours, submissions prepared and joined on a thread of ours, the write relay,
-fills done on the card, textures on their own copy queue, texture read-back
-(boats float), and frame record and replay. Its
-[docs/findings.md](docs/findings.md) has the reasons and the measurements.
+Use `.\target\diag\victory.exe config` to see the resolved file paths (`%LOCALAPPDATA%\victory\cache` and `%LOCALAPPDATA%\victory\data` by default).
 
 ## Credits
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
-
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**: the NVIDIA base, launch scripts, and RTX 5070 benchmarks.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
-  the fork this one started from, and everything in it.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  the 7900 XTX one started from, the people whose pull requests it carries,
-  pull request 1189 (Tissma95) for the Series S interface plane, 927
-  (tippythetaidum) for the face network and 1216 (GamingRipperDoc) for the
-  marked constant buffer slots.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
-  cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
-  reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/xcl-dev/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- **[Filip722](https://github.com/Filip722)**: [pipeline job recovery](https://github.com/fxceless/victory-fork/pull/1353) adapted from fxceless.
-- **[domints](https://github.com/domints)** and **[rorodev6](https://github.com/rorodev6)**: the upstream Agility SDK change and the public Victory port used here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **NVIDIA-MEGALOUD-3070 (`louddifference`):** OptiScaler/DLSS integration + HDR sanitizer baseline, Guard / Journal / Idle List Trim ports, DualSense HID port, PR #18 streaming ports, and RTX 3070 8 GB Windows 10 benchmarks.
+- **[rorodev6/victory-nvidia-megafork](https://github.com/rorodev6/victory-nvidia-megafork):** Base megafork, Windows 10 Agility SDK setup, and NVIDIA documentation.
+- **POLSKAGUROM (`polackangry`):** Guard (`e85f7d3^..c7000c7`), Journal (`9a71103^..871230d`), and Idle List Trim (`45422b4`).
+- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA):** NVIDIA base, PR #18 streaming patches (`029d7ef`, `f194396`, `7260fc1`, `6bf9b09`, `745c59b`, `755115e`), PR #20 DualSense HID (`025abd3`, sourced from `LooperSalty/AnyXboxX`).
+- **[OptiScaler](https://github.com/optiscaler/OptiScaler) & NVIDIA DLSS:** Upscaler redirection on the FidelityFX DX12 path.
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**, **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**, **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)**, and contributors listed in the upstream megafork.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
