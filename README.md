@@ -23,6 +23,7 @@ It is not affiliated with or endorsed by the title's developer or publisher. Lic
   - `VICTORY_PIPELINE_WAIT_BACKLOG=64` (`7260fc1`, `pipeline/make.rs`) — stops blocking up to `VICTORY_PIPELINE_WAIT_MS` on unseen pipelines when >64 are queued.
   - `VICTORY_MEMORY_FRESH=1` (`6bf9b09`, `memory.rs`, `shadow.rs`) & `VICTORY_MEMORY_ARENAS_AHEAD=1` (`745c59b`, `memory.rs`) — marks fresh arenas/directory as already taken at page 1 and prepares the next arena on a background thread.
   - `VICTORY_FILES_BUFFERED=1` (`755115e`, `files.rs`) — enables OS file caching on synchronous read-only package opens.
+  - `VICTORY_SEND_THREAD=1`, `VICTORY_REFRESH_SET=1`, `VICTORY_TITLE_WRITE_RANGE=1`, `VICTORY_UNDER_PARTS=1` (`e0703c1` / `cdef339`, `host/send_thread.rs`, `host/sets.rs`, `host/lean.rs`, `host.rs`, `shadow.rs`, `watch.rs`) — offloads D3D12 command-list submission onto a dedicated worker thread, deduplicates per-submission refresh sets, narrows title-write range queries, and parallelizes sub-piece shadow compares/copies. *(`VICTORY_PIPELINE_SAMPLER_TABLE` is ported behind its flag with default `'0'` in `scripts\play-nvidia.ps1`: enabling it invalidated cached static-sampler PSOs and regressed settled frame time from `66.3 ms` to `91–99 ms` on RTX 3070.)*
 - **Tier 1 Memory & Texture Paths:**
   - `detile.rs` (`e5dc2af`, PR #41) — AVX2/SSE2 SIMD fast path for Xbox micro-tile texture detiling (`victory-formats`).
   - `VICTORY_SECTION_MB=2` (`6db4a58`, PR #44, `section_mb.rs`, `xmem.rs`, `inplace.rs`) — splits the 6.1 GiB physical page pool into 2 MiB sections to reduce Windows section-lock contention during streaming. *(PRs #22, #34, and #39 were benchmarked and intentionally omitted after causing a `~9 ms` median slowdown and hitches in `run-31788`.)*
@@ -47,6 +48,8 @@ Measured in `diag` builds (`--features diagnostics`) with Series S profile and O
 | `run-31788` | Tier 1 full bundle (`#22,#34,#39,#41,#44`) — *reverted `#22,#34,#39`* | `129.45s` / `1733` | `14.86` / `187.0 ms` / `576 ms` | `12.55` / `80.3 ms` (`83.0 ms` med) / `109 ms` *(full-scene)* | `11.31–13.64 FPS` (`5` hitches `>1.1s`) |
 | `run-13236` | PR `#41` AVX2 detiler alone (`#22,#34,#39,#44` off) | `88.32s` / `1446` | `18.58` / `183.6 ms` / `335 ms` | `12.89` / `79.9 ms` (`74.4 ms` med) / `118 ms` *(full-scene)* | `13.85–15.45 FPS` (`0` hitches `>1s`) |
 | `run-5192` | **PR `#41` + `#44` (`VICTORY_SECTION_MB=2`)** | `135.32s` / `1875` | `15.48` / `220.4 ms` / `496 ms` | **`13.83` / `72.9 ms` (`72.5 ms` med) / `97 ms`** *(full-scene)* | **`12.47–15.33 FPS`** (`0` hitches `>1s` settled) |
+| `run-23732` | + PR #18 Parallel Submit + `VICTORY_PIPELINE_SAMPLER_TABLE=1` | `602.28s` / `16669` | `28.09` / `57.5 ms` / `80 ms` *(menu idle ~550s)* | `10.63` / `95.4 ms` (`93.2 ms` med) / `130 ms` *(full-scene)* | `11.00 FPS` final 30s (`48.4s` PSO compile) |
+| `run-8972` | **+ PR #18 Parallel Submit (`VICTORY_PIPELINE_SAMPLER_TABLE=0`)** | `189.07s` / `3462` | `18.87` / `64.4 ms` / `108 ms` | **`14.25` / `71.7 ms` (`66.3 ms` med) / `95 ms`** *(full-scene)* | **`14.82–15.95 FPS`** (`14.10 FPS` all `drawn>50k`, `0` `"being made"`) |
 
 - Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
 

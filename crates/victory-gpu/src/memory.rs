@@ -73,6 +73,7 @@ use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
+use crate::host::sets::{CopySet, Member};
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
@@ -232,6 +233,11 @@ struct Memory {
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
+    /// The set of copies a list brings up to date, made for the number of
+    /// copies it holds. Copies only ever grow in number, and a copy's span
+    /// does not change after it is numbered, so a set stays right while the
+    /// count is the same.
+    set: Option<Arc<CopySet>>,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -323,6 +329,7 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
+            set: None,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -834,11 +841,49 @@ impl Memory {
         }
     }
 
+    /// The members `bring_up` refreshes, in copy-number order.
+    fn set_members(&self) -> Vec<Member> {
+        let mut members = Vec::with_capacity(self.copies.len());
+        for shadow in &self.copies {
+            let (start, len) = shadow.span();
+            members.push(Member { shadow: shadow.clone(), at: start as usize, len: len as usize });
+        }
+        members
+    }
+
+    /// The set of copies a list brings up, kept while the number of copies
+    /// stays the same.
+    fn copy_set(&mut self) -> Arc<CopySet> {
+        if let Some(set) = &self.set
+            && set.copies() == self.copies.len()
+        {
+            if !crate::host::sets::check() {
+                return set.clone();
+            }
+            let fresh = self.set_members();
+            let old = set.members();
+            let same = fresh.len() == old.len()
+                && fresh.iter().zip(old).all(|(a, b)| Arc::ptr_eq(&a.shadow, &b.shadow) && a.at == b.at && a.len == b.len);
+            if same {
+                return set.clone();
+            }
+            crate::host::sets::mismatch("a refresh set was out of date for the copies it was made for");
+        }
+        let set = Arc::new(CopySet::new(self.copies.len(), self.set_members()));
+        self.set = Some(set.clone());
+        set
+    }
+
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
-    fn bring_up(&self, list: &HostList) {
+    fn bring_up(&mut self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
+        if crate::host::sets::on() {
+            let set = self.copy_set();
+            list.defer_refresh_set(&set);
+            return;
+        }
         for shadow in &self.copies {
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);

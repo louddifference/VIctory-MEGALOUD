@@ -64,6 +64,8 @@ $settings = @{
     VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_SMART_COPY_BACK = '1'; VICTORY_REFRESH_STAMP = '1'; VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1'; VICTORY_LIMIT_IDLE_LIST_TRIM = '1'
     VICTORY_SEND_COPIED_FIND = '1'; VICTORY_STAGING_NO_ZERO = '1'; VICTORY_PIPELINE_WAIT_BACKLOG = '64'
     VICTORY_MEMORY_FRESH = '1'; VICTORY_MEMORY_ARENAS_AHEAD = '1'; VICTORY_FILES_BUFFERED = '1'; VICTORY_SECTION_MB = '2'
+    # PR #18 parallel submit/refresh stack (VICTORY_PIPELINE_SAMPLER_TABLE left '0': invalidated cached static-sampler PSOs and lost ~3.6 FPS in A/B testing).
+    VICTORY_PIPELINE_SAMPLER_TABLE = '0'; VICTORY_REFRESH_SET = '1'; VICTORY_TITLE_WRITE_RANGE = '1'; VICTORY_UNDER_PARTS = '1'; VICTORY_SEND_THREAD = '1'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }

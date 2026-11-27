@@ -1215,6 +1215,20 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether `refresh` of this buffer is quick: it reads at most `limit`
+    /// bytes of title memory, or it was read ahead already and returns at
+    /// once. Never blocks on another thread's held lock.
+    pub(crate) fn cheap(&self, limit: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Ok(last) = self.last.try_lock() else {
+            return false;
+        };
+        if self.read <= limit {
+            return true;
+        }
+        self.once.load(Relaxed) && last.hash.is_some()
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {
