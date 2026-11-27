@@ -59,8 +59,9 @@ $settings = @{
     # Ray walks end at the root while the structure builder is off (emit/intersect.rs).
     VICTORY_BVH_MISS = '1'
     # Memory compares on the card instead of the CPU: 1024 MB fits 8 GB cards without pushing textures over PCIe;
+    # include sub-1 MiB buffer copies on card (`0`), pre-ask hot 2 MiB write-watch pieces every 2 ms (`VICTORY_ASK_EARLY`),
     # skip redundant landings, keep freed buffers on >=12 GB free RAM, and spin-wait 31/32 Sleep(0) polls.
-    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1024'; VICTORY_LAND_SKIP = '1'; VICTORY_SLEEP_SPIN = '32'; VICTORY_KEEP_FREED = '1'
+    VICTORY_CARD_BUFFERS_MIN_MB = '0'; VICTORY_CARD_BUFFERS_MB = '1024'; VICTORY_ASK_EARLY = '2'; VICTORY_LAND_SKIP = '1'; VICTORY_SLEEP_SPIN = '32'; VICTORY_KEEP_FREED = '1'
     VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_SMART_COPY_BACK = '1'; VICTORY_REFRESH_STAMP = '1'; VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1'; VICTORY_LIMIT_IDLE_LIST_TRIM = '1'
     VICTORY_SEND_COPIED_FIND = '1'; VICTORY_STAGING_NO_ZERO = '1'; VICTORY_PIPELINE_WAIT_BACKLOG = '64'
     VICTORY_MEMORY_FRESH = '1'; VICTORY_MEMORY_ARENAS_AHEAD = '1'; VICTORY_FILES_BUFFERED = '1'; VICTORY_SECTION_MB = '2'
