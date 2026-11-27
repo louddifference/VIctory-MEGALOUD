@@ -307,8 +307,58 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, and with [`find_copied`] the same
+/// copies by where they start, behind the one lock.
+static CARDED: Mutex<Carded> = Mutex::new(Carded { list: Vec::new(), by_start: BTreeMap::new(), longest: 0 });
+
+/// What [`CARDED`] holds.
+struct Carded {
+    list: Vec<std::sync::Weak<Shadow>>,
+    /// With [`find_copied`]: every copy of `list` by (start, ptr) with where it ends.
+    by_start: BTreeMap<(usize, u64), (usize, std::sync::Weak<Shadow>)>,
+    /// The longest copy `by_start` ever held: a copy that reaches into an
+    /// address starts at most so far below it. Never shrinks.
+    longest: usize,
+}
+
+/// Whether [`send_copied`] finds the copies a title buffer copy touches by
+/// where they start (`VICTORY_SEND_COPIED_FIND=1`, off by default).
+fn find_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_COPIED_FIND").is_some_and(|v| v == "1"))
+}
+
+/// Registers a carded shadow in [`CARDED`].
+fn push_carded(shadow: &Arc<Shadow>) {
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.list.push(Arc::downgrade(shadow));
+    if find_copied() {
+        let (start, len) = (shadow.start as usize, shadow.len as usize);
+        let id = Arc::as_ptr(shadow) as usize as u64;
+        carded.by_start.insert((start, id), (start + len, Arc::downgrade(shadow)));
+        carded.longest = carded.longest.max(len);
+    }
+}
+
+/// Of `by_start` (copies by (start, id), each with its end), those that hold
+/// some of `[dst, dst + len)`: a copy that does starts below `dst + len`
+/// and, being at most `longest` long, at or above `dst - longest`.
+fn overlapping<V>(
+    by_start: &BTreeMap<(usize, u64), (usize, V)>,
+    longest: usize,
+    dst: usize,
+    len: usize,
+) -> impl Iterator<Item = (u64, &V)> {
+    let end = dst.saturating_add(len);
+    by_start
+        .range((dst.saturating_sub(longest), 0)..(end, 0))
+        .filter(move |&(&(start, _), &(stop, _))| start < end && stop > dst)
+        .map(|(&(_, id), (_, v))| (id, v))
+}
+
+/// Since the last frame line, [`send_copied`]'s calls, its nanoseconds and
+/// the copies it found holding the destination.
+pub(crate) static SEND_COPIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
@@ -322,7 +372,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -613,8 +663,9 @@ impl SentRuns {
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    let carded = &mut *carded;
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
+    carded.list.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -719,23 +770,70 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let started = std::time::Instant::now();
+    let found = if find_copied() {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let found: Vec<Arc<Shadow>> = overlapping(&carded.by_start, carded.longest, dst, len)
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect();
+        if carded.by_start.len() > carded.list.len().saturating_mul(2).max(1024) {
+            carded.by_start.retain(|_, (_, weak)| weak.strong_count() > 0);
+        }
+        found
+    } else {
+        carded_copies()
+    };
+    let mut hits = 0;
+    for shadow in found {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
         if from >= to {
             continue;
         }
+        hits += 1;
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
     }
+    SEND_COPIED[0].fetch_add(1, Ordering::Relaxed);
+    SEND_COPIED[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    SEND_COPIED[2].fetch_add(hits, Ordering::Relaxed);
 }
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).list.iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+/// [`overlapping`]: the copies a title buffer copy touches, by their start.
+#[cfg(test)]
+mod overlapping_tests {
+    use super::overlapping;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn finds_every_copy_that_holds_a_byte() {
+        let mut tree = BTreeMap::new();
+        let mut add = |start: usize, len: usize, id: u64| {
+            tree.insert((start, id), (start + len, id));
+        };
+        add(0x1000, 0x800, 1);
+        add(0x1400, 0x1000, 2);
+        add(0x1800, 0x100, 3);
+        add(0x1800, 0x10, 4);
+        add(0x1900, 0x100, 5);
+        add(0x10, 0x20, 6);
+        let longest = 0x1000;
+        let mut found: Vec<u64> = overlapping(&tree, longest, 0x1800, 0x100).map(|(id, _)| id).collect();
+        found.sort_unstable();
+        assert_eq!(found, [2, 3, 4]);
+        let low: Vec<u64> = overlapping(&tree, longest, 0x20, 4).map(|(id, _)| id).collect();
+        assert_eq!(low, [6]);
+        assert_eq!(overlapping(&tree, longest, 0x3000, 0x100).count(), 0);
+        assert_eq!(overlapping(&tree, longest, usize::MAX - 8, 0x100).count(), 0);
+    }
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -3133,6 +3231,15 @@ impl Shadow {
         }
     }
 
+    /// Notes every page as taken at [`FRESH_TAKEN`], before the copy is
+    /// shared: a copy of fresh zeroed memory whose two sides begin as zeros
+    /// ([`by_address`]).
+    fn start_fresh(&mut self) {
+        for at in self.copied.get_mut().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            *at = FRESH_TAKEN;
+        }
+    }
+
     /// After the submission ran: copies the bytes its shaders wrote back
     /// into title memory (unmapped pages left alone), and only those: the
     /// title's threads write the same buffers while the GPU runs (its
@@ -5035,7 +5142,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            push_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5198,7 +5305,19 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// What shaders write there by address is not brought back, so the copy is
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
-pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+/// Whether a copy by address of memory of ours that is fresh and zeroed
+/// starts with every page noted as taken ([`Shadow::start_fresh`]),
+/// (`VICTORY_MEMORY_FRESH=1`, off by default).
+fn fresh_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_FRESH").is_some_and(|v| v == "1"))
+}
+
+/// The asking every page of a copy of fresh memory is noted as taken at
+/// ([`Shadow::start_fresh`]).
+const FRESH_TAKEN: u64 = 1;
+
+pub(crate) fn by_address(start: u64, len: u64, fresh: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5232,6 +5351,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
+    if fresh && fresh_memory() {
+        shadow.start_fresh();
+    }
     shadow.card = Some(Card {
         staging,
         before: Mutex::default(),
@@ -5241,7 +5363,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    push_carded(&shadow);
     Some(shadow)
 }
 
@@ -5345,7 +5467,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        push_carded(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());

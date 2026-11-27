@@ -258,6 +258,93 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+/// What `VICTORY_FILES_BUFFERED` asks of the title's opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Buffered {
+    Count,
+    Clear,
+}
+
+fn buffered() -> Option<Buffered> {
+    static MODE: std::sync::OnceLock<Option<Buffered>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_FILES_BUFFERED").as_deref().map(str::trim) {
+        Ok("count") => Some(Buffered::Count),
+        Ok("1") => Some(Buffered::Clear),
+        _ => None,
+    })
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+
+fn buffered_flags(access: u32, disposition: u32, flags: u32, rewritten: bool, clear: bool) -> u32 {
+    if clear
+        && rewritten
+        && access == GENERIC_READ
+        && disposition == OPEN_EXISTING
+        && flags & FILE_FLAG_NO_BUFFERING != 0
+        && flags & FILE_FLAG_OVERLAPPED == 0
+    {
+        flags & !FILE_FLAG_NO_BUFFERING
+    } else {
+        flags
+    }
+}
+
+static FILES_BUFFERED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+static OPEN_KINDS: Mutex<Option<std::collections::HashSet<(u32, u32, bool, bool)>>> = Mutex::new(None);
+
+fn open_flags(access: u32, disposition: u32, flags: u32, rewritten: bool) -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(mode) = buffered() else {
+        return flags;
+    };
+    let out = buffered_flags(access, disposition, flags, rewritten, mode == Buffered::Clear);
+    let cleared = out != flags;
+    let n = FILES_BUFFERED[0].fetch_add(1, Relaxed) + 1;
+    if flags & FILE_FLAG_NO_BUFFERING != 0 {
+        FILES_BUFFERED[1].fetch_add(1, Relaxed);
+        if flags & FILE_FLAG_OVERLAPPED != 0 {
+            FILES_BUFFERED[2].fetch_add(1, Relaxed);
+        }
+    }
+    if cleared {
+        FILES_BUFFERED[3].fetch_add(1, Relaxed);
+    }
+    let new = OPEN_KINDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert((access, flags, rewritten, cleared));
+    if new {
+        tracing::info!(
+            access = format_args!("{access:#x}"),
+            flags = format_args!("{flags:#x}"),
+            on_a_virtual_drive = rewritten,
+            cleared,
+            "files: a kind of open not seen before (VICTORY_FILES_BUFFERED)"
+        );
+    }
+    if n.is_power_of_two() {
+        files_line();
+    }
+    out
+}
+
+fn files_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [opens, bypass, overlapped, cleared, reads, bytes, micros] = [0, 1, 2, 3, 4, 5, 6].map(|i| FILES_BUFFERED[i].load(Relaxed));
+    tracing::info!(
+        "files since the start (VICTORY_FILES_BUFFERED): {opens} opens, {bypass} of them past the system's file cache \
+         ({overlapped} of these overlapped, passed through), {cleared} read through the cache now; the title's ReadFile: \
+         {reads} calls, {} MB, {:.1} ms in the host's call",
+        bytes >> 20,
+        micros as f64 / 1e3
+    );
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -270,6 +357,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = open_flags(access, disposition, flags, p.1.is_some());
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -292,6 +380,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
+            let flags = open_flags(access, disposition, flags, true);
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
@@ -303,6 +392,7 @@ pub extern "system" fn CreateFileA(
             )
         }
         None => {
+            let flags = open_flags(access, disposition, flags, false);
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 path,
                 access,
@@ -536,12 +626,24 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let started = buffered().map(|_| std::time::Instant::now());
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if let Some(started) = started {
+        use std::sync::atomic::Ordering::Relaxed;
+        let micros = started.elapsed().as_micros() as u64;
+        let got = if done != 0 && !read.is_null() { u64::from(unsafe { read.read_unaligned() }) } else { 0 };
+        let n = FILES_BUFFERED[4].fetch_add(1, Relaxed) + 1;
+        FILES_BUFFERED[5].fetch_add(got, Relaxed);
+        FILES_BUFFERED[6].fetch_add(micros, Relaxed);
+        if n >= 1024 && n.is_power_of_two() {
+            files_line();
+        }
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.

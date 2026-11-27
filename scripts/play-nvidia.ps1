@@ -62,6 +62,8 @@ $settings = @{
     # skip redundant landings, keep freed buffers on >=12 GB free RAM, and spin-wait 31/32 Sleep(0) polls.
     VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1024'; VICTORY_LAND_SKIP = '1'; VICTORY_SLEEP_SPIN = '32'; VICTORY_KEEP_FREED = '1'
     VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_SMART_COPY_BACK = '1'; VICTORY_REFRESH_STAMP = '1'; VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1'; VICTORY_LIMIT_IDLE_LIST_TRIM = '1'
+    VICTORY_SEND_COPIED_FIND = '1'; VICTORY_STAGING_NO_ZERO = '1'; VICTORY_PIPELINE_WAIT_BACKLOG = '64'
+    VICTORY_MEMORY_FRESH = '1'; VICTORY_MEMORY_ARENAS_AHEAD = '1'; VICTORY_FILES_BUFFERED = '1'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }

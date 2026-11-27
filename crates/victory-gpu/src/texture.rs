@@ -95,6 +95,22 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
+    /// With `VICTORY_STAGING_NO_ZERO=1` ([`crate::pool::no_zero`]): the
+    /// piece was used before and was handed out as it was, and nothing has
+    /// written all of it since.
+    unzeroed: std::sync::atomic::AtomicBool,
+}
+
+/// Since the last pass line, with [`crate::pool::no_zero`]: staging pieces
+/// handed out without their zero-fill, those zero-filled where a copy from
+/// them was recorded, and those zero-filled when made.
+pub(crate) static STAGING_ZEROS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether detiling writes every byte the copies of a staging buffer read.
+fn detile_covers(parts: impl IntoIterator<Item = (Option<(u64, u32, u32)>, (u64, u32, u32))>) -> bool {
+    parts.into_iter().all(|(level, (row_bytes, rows, depth))| {
+        level.is_some_and(|(written, high, deep)| written >= row_bytes && high >= rows && deep >= depth)
+    })
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -856,6 +872,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         };
         staging.expected.store(there, Relaxed);
     }
+    // (Recorded before the check that detiles it: its zeros now, if it was
+    // handed out without them.)
+    staging.zero_if_unwritten();
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
@@ -1482,6 +1501,9 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // (Never set without `VICTORY_STAGING_NO_ZERO`.)
+        let unzeroed = self.unzeroed.load(std::sync::atomic::Ordering::Relaxed);
+        let mut failed = false;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -1500,13 +1522,41 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
+            if failed {
+                linear.fill(0);
+                continue;
+            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                if !unzeroed {
+                    return;
+                }
+                linear.fill(0);
+                failed = true;
             }
+        }
+        // Every byte a copy reads is written now ([`detile_covers`]).
+        if unzeroed {
+            self.unzeroed.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Where a copy from the staging buffer is recorded: a piece handed out
+    /// without its zero-fill that nothing has detiled whole is zero-filled now.
+    pub(crate) fn zero_if_unwritten(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.unzeroed.load(Relaxed) {
+            return;
+        }
+        let _last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if self.unzeroed.swap(false, Relaxed) {
+            // SAFETY: the staging buffer's own bytes of its mapping, written
+            // only under `last`'s lock, which is held.
+            unsafe { std::ptr::write_bytes(self.data, 0, self.bytes as usize) };
+            STAGING_ZEROS[1].fetch_add(1, Relaxed);
         }
     }
 }
@@ -1872,6 +1922,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
     let mut rows = vec![0u32; count as usize];
     let mut total = 0;
+    // With `VICTORY_STAGING_NO_ZERO`, the bytes of each row a copy reads too.
+    let no_zero = crate::pool::no_zero();
+    let mut row_bytes = if no_zero { vec![0u64; count as usize] } else { Vec::new() };
     // SAFETY: outputs for `count` subresources.
     unsafe {
         host.device.GetCopyableFootprints(
@@ -1881,12 +1934,28 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             0,
             Some(footprints.as_mut_ptr()),
             Some(rows.as_mut_ptr()),
-            None,
+            if no_zero { Some(row_bytes.as_mut_ptr()) } else { None },
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
-        Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
+    let leave = no_zero && {
+        let levels = mips - first;
+        detile_covers((0..count as usize).map(|i| {
+            let mip = first + i as u32 % levels;
+            let level = layout
+                .mips
+                .get(mip as usize)
+                .map(|m| (u64::from(m.width) * u64::from(layout.desc.element_bytes), m.height, m.depth));
+            (level, (row_bytes[i], rows[i], footprints[i].Footprint.Depth))
+        }))
+    };
+    let (piece, buffer, base, data, unzeroed) = match crate::pool::staging(host, total, leave) {
+        Some((piece, buffer, base, data, again)) => {
+            if no_zero && again {
+                STAGING_ZEROS[if leave { 0 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            (Some(piece), buffer, base, data, leave && again)
+        }
         None => {
             let (buffer, data) = host.upload_buffer(total)?;
             crate::host::name(&buffer, || {
@@ -1895,7 +1964,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                     d.Width, d.Height, d.DepthOrArraySize, d.Format.0
                 )
             });
-            (None, buffer, 0, data)
+            (None, buffer, 0, data, false)
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
@@ -1930,6 +1999,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         detiled: std::sync::atomic::AtomicU32::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
+        unzeroed: std::sync::atomic::AtomicBool::new(unzeroed),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

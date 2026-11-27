@@ -287,11 +287,31 @@ fn wait_once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_PIPELINE_WAIT_BACKLOG=n` (read once, unset by default): past
+/// `n` pipelines queued, a draw's pipeline is not waited for at all and the
+/// draw is dropped at once, as it is when the budget runs out. Unset, every
+/// draw waits as before.
+fn backlog() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_PIPELINE_WAIT_BACKLOG")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(most) = most {
+            tracing::info!(most, "host pipelines are not waited for while more than this many are queued");
+        }
+        most
+    })
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
+        return;
+    }
+    if !screen && backlog().is_some_and(|most| WAITING.load(Ordering::Relaxed) > most) {
         return;
     }
     // LOCAL: what is left of this pipeline's own budget ([`wait_once`]).

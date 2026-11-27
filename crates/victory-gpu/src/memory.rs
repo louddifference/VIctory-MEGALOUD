@@ -118,6 +118,89 @@ pub(crate) enum Use {
     Builds { back: bool },
 }
 
+/// Whether the next arena is made ahead, by a thread of its own
+/// (`VICTORY_MEMORY_ARENAS_AHEAD=1`, off by default).
+fn arenas_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_ARENAS_AHEAD").is_some_and(|v| v == "1"))
+}
+
+static AHEAD: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+static AHEAD_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AHEAD_PAUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn want_ahead(free: usize, held: usize, copies: usize) -> bool {
+    free < 2 * SPARE && held + free + (ARENA / PAGE) as usize <= MOST && copies < COPIES as usize
+}
+
+fn free_reserved(at: usize) {
+    // SAFETY: `at` came from `crate::upload::reserve`.
+    unsafe {
+        windows_sys::Win32::System::Memory::VirtualFree(
+            at as *mut _,
+            0,
+            windows_sys::Win32::System::Memory::MEM_RELEASE,
+        );
+    }
+}
+
+fn wake_ahead() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::frame::current() < AHEAD_PAUSED.load(Relaxed) || AHEAD_BUSY.swap(true, Relaxed) {
+        return;
+    }
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("victory-arenas".into()).spawn(make_ahead).is_ok();
+        if !spawned {
+            tracing::warn!("title memory by address: the arenas thread could not be started; arenas are made as before");
+        }
+        spawned
+    });
+    if !started {
+        return;
+    }
+    *AHEAD.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    AHEAD.1.notify_one();
+}
+
+fn make_ahead() {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        {
+            let mut asked = AHEAD.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*asked {
+                asked = AHEAD.1.wait(asked).unwrap_or_else(|e| e.into_inner());
+            }
+            *asked = false;
+        }
+        let made = crate::upload::reserve(ARENA as usize).and_then(|at| {
+            let copy = crate::shadow::by_address(at as u64, ARENA, true);
+            if copy.is_none() {
+                free_reserved(at);
+            }
+            copy.map(|copy| (at, copy))
+        });
+        match made {
+            None => {
+                AHEAD_PAUSED.store(crate::frame::current() + 30, Relaxed);
+            }
+            Some((at, copy)) => {
+                let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.as_mut() {
+                    Some(m) if m.ahead.is_none() => m.ahead = Some((at, copy)),
+                    _ => {
+                        drop(guard);
+                        drop(copy);
+                        free_reserved(at);
+                    }
+                }
+            }
+        }
+        AHEAD_BUSY.store(false, Relaxed);
+    }
+}
+
 /// A page of title memory in an arena.
 struct Held {
     /// Where in the arena's memory, and the arena's place in `copies`.
@@ -178,6 +261,8 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// With [`arenas_ahead`]: an arena the thread made, not numbered yet.
+    ahead: Option<(usize, Arc<Shadow>)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -225,7 +310,7 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let directory = crate::shadow::by_address(entries as u64, bytes, true)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -253,6 +338,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            ahead: None,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -360,7 +446,7 @@ impl Memory {
         // Small title buffers in it: what the builder stores in them comes
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
-            if let Some(shadow) = crate::shadow::by_address(start, PAGE)
+            if let Some(shadow) = crate::shadow::by_address(start, PAGE, false)
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
@@ -390,10 +476,17 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            return false;
+        let (at, copy) = match self.ahead.take() {
+            Some((at, copy)) => (at, Some(copy)),
+            None => {
+                let Some(at) = crate::upload::reserve(ARENA as usize) else {
+                    return false;
+                };
+                (at, crate::shadow::by_address(at as u64, ARENA, true))
+            }
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = copy.and_then(|s| self.number(s)) else {
+            free_reserved(at);
             return false;
         };
         self.arenas.push((n, at));
@@ -927,6 +1020,9 @@ pub(crate) fn ready(
         list.first_use(SIZES);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    if builds && arenas_ahead() && m.ahead.is_none() && want_ahead(m.free.len(), m.pages.len(), m.copies.len()) {
+        wake_ahead();
+    }
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
