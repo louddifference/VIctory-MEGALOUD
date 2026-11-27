@@ -669,9 +669,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let compile_began = std::time::Instant::now();
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                #[cfg(feature = "diagnostics")]
+                crate::telemetry::note_pipeline_refused(format!("{shaders:?}"), format!("root signature: {e}"));
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
                 return None;
             }
@@ -703,11 +706,18 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::telemetry::note_pipeline_refused(format!("{shaders:?}"), e.to_string());
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
                 }
             };
+            #[cfg(feature = "diagnostics")]
+            crate::telemetry::note_pipeline_ok(
+                format!("{shaders:?}"),
+                compile_began.elapsed().as_secs_f64() * 1000.0,
+            );
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -862,11 +872,18 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                #[cfg(feature = "diagnostics")]
+                crate::telemetry::note_pipeline_refused(format!("{shaders:?}"), e.to_string());
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;
             }
         };
+        #[cfg(feature = "diagnostics")]
+        crate::telemetry::note_pipeline_ok(
+            format!("{shaders:?}"),
+            compile_began.elapsed().as_secs_f64() * 1000.0,
+        );
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(

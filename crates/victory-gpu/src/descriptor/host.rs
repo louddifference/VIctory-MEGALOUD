@@ -158,6 +158,8 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Unique id for thread-local slab caching (`HostHeap::dynamic_slab`).
+    slab_id: u64,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -1446,6 +1448,28 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+fn find_free_run(slice: &[bool], n: usize) -> Option<usize> {
+    if n == 0 || slice.len() < n {
+        return None;
+    }
+    if n == 1 {
+        return slice.iter().position(|&b| !b);
+    }
+    let mut i = 0;
+    while i + n <= slice.len() {
+        let off = slice[i..].iter().position(|&b| !b)?;
+        i += off;
+        if i + n > slice.len() {
+            return None;
+        }
+        match slice[i..i + n].iter().rposition(|&b| b) {
+            None => return Some(i),
+            Some(taken_at) => i += taken_at + 1,
+        }
+    }
+    None
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -1469,7 +1493,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         return *CAPPED.get_or_init(|| {
             let asked = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
-            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
+            let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null * 3) / 4);
             if slots != DYNAMIC {
                 tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
             }
@@ -1592,6 +1616,10 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
+            slab_id: {
+                static NEXT_SLAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT_SLAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -1711,22 +1739,13 @@ impl HostHeap {
         let cursor = *next as usize;
         let end = self.dynamic as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough {
+            find_free_run(&taken[cursor..end], n)
+                .map(|i| cursor + i)
+                .or_else(|| find_free_run(&taken[..second_end], n))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2574,6 +2593,58 @@ impl HostHeap {
             self.changed.put(index);
         }
         stale
+    }
+
+    /// Fast thread-local slab allocator on top of [`HostHeap::dynamic`].
+    /// Avoids locking `self.next` on every draw/dispatch for small tables (`n <= 64`).
+    pub(crate) fn dynamic_slab(&self, n: u32) -> Option<u32> {
+        const SLAB_MAX_REQ: u32 = 64;
+        const SLAB_SIZE: u32 = 512;
+        if self.sampler || n == 0 || n > SLAB_MAX_REQ {
+            return self.dynamic(n);
+        }
+        std::thread_local! {
+            static SLABS: std::cell::RefCell<[(u64, u32, u32); 4]> =
+                const { std::cell::RefCell::new([(0, 0, 0); 4]) };
+        }
+        let mut leftover: Option<(u32, u32)> = None;
+        let hit = SLABS.with(|cell| {
+            let mut slabs = cell.borrow_mut();
+            if let Some(entry) = slabs.iter_mut().find(|e| e.0 == self.slab_id) {
+                if entry.2 >= n {
+                    let at = entry.1;
+                    entry.1 += n;
+                    entry.2 -= n;
+                    return Some(at);
+                }
+                if entry.2 > 0 {
+                    leftover = Some((entry.1, entry.2));
+                    entry.2 = 0;
+                }
+            }
+            None
+        });
+        if hit.is_some() {
+            return hit;
+        }
+        if let Some((at, rem)) = leftover {
+            self.release(at, rem);
+        }
+        if self.free.load(std::sync::atomic::Ordering::Relaxed) > SLAB_SIZE * 4
+            && let Some(base) = self.dynamic(SLAB_SIZE)
+        {
+            SLABS.with(|cell| {
+                let mut slabs = cell.borrow_mut();
+                let idx = slabs
+                    .iter()
+                    .position(|e| e.0 == self.slab_id)
+                    .or_else(|| slabs.iter().position(|e| e.0 == 0))
+                    .unwrap_or(0);
+                slabs[idx] = (self.slab_id, base + n, SLAB_SIZE - n);
+            });
+            return Some(base);
+        }
+        self.dynamic(n)
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]

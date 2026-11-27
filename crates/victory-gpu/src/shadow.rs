@@ -38,8 +38,8 @@ pub(crate) struct Shadow {
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
-    start: u64,
-    len: u64,
+    pub(crate) start: u64,
+    pub(crate) len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -102,6 +102,7 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    stamp: crate::stamp::Stamp,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2988,6 +2989,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            stamp: crate::stamp::Stamp::default(),
         }
     }
 
@@ -3690,6 +3692,7 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        let seq = crate::stamp::on().then(crate::stamp::now);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -3698,16 +3701,31 @@ impl Shadow {
             let (mut at, mut bytes) = (from, 0);
             for (a, e) in busy {
                 if a > at {
-                    bytes += self.update_free(at, a);
+                    if !seq.is_some_and(|s| self.stamp.current(s, at, a, start, end)) {
+                        bytes += self.update_free(at, a);
+                        if let Some(s) = seq {
+                            self.stamp.mark(s, at, a, start, end);
+                        }
+                    }
                 }
                 at = at.max(e);
             }
-            if at < to {
+            if at < to && !seq.is_some_and(|s| self.stamp.current(s, at, to, start, end)) {
                 bytes += self.update_free(at, to);
+                if let Some(s) = seq {
+                    self.stamp.mark(s, at, to, start, end);
+                }
             }
             return bytes;
         }
-        self.update_free(from, to)
+        if seq.is_some_and(|s| self.stamp.current(s, from, to, start, end)) {
+            return 0;
+        }
+        let bytes = self.update_free(from, to);
+        if let Some(s) = seq {
+            self.stamp.mark(s, from, to, start, end);
+        }
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy

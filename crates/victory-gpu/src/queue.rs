@@ -926,6 +926,8 @@ extern "system" fn present(
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     note_planes(planes, plane_parameters);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::telemetry::on_present(frame);
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;

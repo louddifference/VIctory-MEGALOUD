@@ -164,19 +164,27 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        user_data = t.host.user_data.len(),
-                        samplers = t.host.samplers.len(),
-                        "shader translated"
-                    ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Ok(t) => {
+                        #[cfg(all(windows, feature = "diagnostics"))]
+                        crate::telemetry::note_shader(self.stage, &self.hash, None);
+                        tracing::info!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            user_data = t.host.user_data.len(),
+                            samplers = t.host.samplers.len(),
+                            "shader translated"
+                        );
+                    }
+                    Err(e) => {
+                        #[cfg(all(windows, feature = "diagnostics"))]
+                        crate::telemetry::note_shader(self.stage, &self.hash, Some(e));
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                    }
                 }
                 done.ok()
             })
@@ -418,6 +426,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Whether this pipeline matches `VICTORY_SKIP_PIPELINES`.
+    #[cfg(windows)]
+    skipped: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -483,8 +494,8 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn parse_skip_hashes(value: &str) -> Vec<String> {
+#[cfg(windows)]
+fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
     value
         .split(',')
         .map(str::trim)
@@ -503,13 +514,18 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+#[cfg(windows)]
+fn skip_hashes() -> &'static std::collections::HashSet<String> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    let hashes = skip_hashes();
     if hashes.is_empty() {
         return None;
     }
@@ -519,9 +535,42 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skipped
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+static CALLED_PIPELINES: Mutex<Vec<std::sync::Weak<make::Pending>>> = Mutex::new(Vec::new());
+
+/// Records a non-skipped draw/dispatch on `this` (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_call(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let host = &pipeline(this).host;
+    if host.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        CALLED_PIPELINES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(host));
+    }
+}
+
+/// Top `limit` most-called non-skipped pipelines since start (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn top_called(limit: usize) -> Vec<(u64, String)> {
+    let guard = CALLED_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rows: Vec<(u64, String)> = guard
+        .iter()
+        .filter_map(|w| w.upgrade())
+        .map(|h| (h.calls.load(std::sync::atomic::Ordering::Relaxed), format!("{:?}", h.shaders)))
+        .filter(|(c, _)| *c > 0)
+        .collect();
+    rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit);
+    rows
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -544,6 +593,7 @@ pub(crate) fn note_drop(this: This) {
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {
+    crate::telemetry::note_drop(&why);
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
@@ -579,11 +629,18 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
+    let skipped = {
+        let hashes = skip_hashes();
+        !hashes.is_empty() && shaders.iter().any(|shader| hashes.contains(&shader.hash))
+    };
+    #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    if !skipped {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -600,6 +657,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

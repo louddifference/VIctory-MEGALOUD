@@ -307,6 +307,15 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     } else {
         format!("{file}.dll")
     };
+    #[cfg(windows)]
+    if super::fidelityfx::replaces(&file)
+        && let Some(m) = registry().iter().find(|m| m.serves(&file))
+    {
+        if load {
+            tracing::info!(dll = file, "redirected to the PC FidelityFX DLL");
+        }
+        return Some(handle(m));
+    }
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
@@ -434,6 +443,55 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// `VICTORY_SLEEP_SPIN=<n>`: replace `n - 1` out of `n` `Sleep(0)` calls with
+/// `std::hint::spin_loop()` (`pause`) instead of yielding the thread's scheduler
+/// time slice on every iteration of the title's wait loops.
+fn sleep_spin_n() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_SLEEP_SPIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[allow(non_snake_case)]
+unsafe extern "system" fn Sleep(ms: u32) {
+    if ms == 0 {
+        let n = sleep_spin_n();
+        if n > 1 {
+            thread_local! {
+                static COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+            }
+            let c = COUNT.with(|cell| {
+                let next = cell.get().wrapping_add(1);
+                cell.set(next);
+                next
+            });
+            if !c.is_multiple_of(n) {
+                std::hint::spin_loop();
+                return;
+            }
+        }
+    }
+    #[cfg(windows)]
+    host::sleep(ms);
+}
+
+pub(crate) fn sleep_module() -> HleModule {
+    let exports = if sleep_spin_n() > 1 {
+        vec![hle_export!(Sleep)]
+    } else {
+        Vec::new()
+    };
+    HleModule {
+        name: "sleep_spin",
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
+        exports,
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -489,7 +547,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{Sleep as WinSleep, TerminateProcess};
 
     unsafe extern "C" {
         #[link_name = "exit"]
@@ -500,6 +558,11 @@ mod host {
 
     // SAFETY (every function): forwarding the title's own arguments to the
     // host API of the same name.
+
+    pub(super) fn sleep(ms: u32) {
+        // SAFETY: see above.
+        unsafe { WinSleep(ms) };
+    }
 
     pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
         // SAFETY: see above.

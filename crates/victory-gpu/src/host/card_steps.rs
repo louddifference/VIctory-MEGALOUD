@@ -261,7 +261,9 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
+    let rw: Vec<Option<((usize, usize), (usize, usize))>> = does.iter().map(reads_writes).collect();
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
     for (i, d) in does.iter().enumerate() {
@@ -278,8 +280,11 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
-            if let Some((r, w)) = reads_writes(&does[i]) {
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
+            if let Some((r, w)) = rw[i] {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
                 }
@@ -291,7 +296,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -299,7 +304,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                 continue;
             }
-            if let Some((r, w)) = reads_writes(d)
+            if let Some((r, w)) = rw[i]
                 && (touched(&written, r) || touched(&written, w) || touched(&read, w))
             {
                 more.push(i);
@@ -315,7 +320,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         {
             let (to, from) = ((dst, dst + len), (src, src + len));
             let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                rw[i].is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
             };
             let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
             *behind = found.map(|i| (p, i));
@@ -330,7 +335,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut behind: Vec<(usize, usize)> = Vec::new();
     for (i, d) in does.iter().enumerate() {
         if taken[i] {
-            if let Some((_, w)) = reads_writes(d)
+            if let Some((_, w)) = rw[i]
                 && w.0 < w.1
             {
                 join_ranges(&mut behind, [w]);
@@ -352,26 +357,34 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
     for &i in &order {
-        let Some((r, w)) = reads_writes(&does[i]) else {
+        let Some((r, w)) = rw[i] else {
             continue;
         };
         let writes = w.0 < w.1;
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
-            }
-        }
         if writes {
+            for k in 0..out.len() {
+                let (j, at): (usize, u32) = out[k];
+                let Some((jr, jw)) = rw[j] else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                let (j, at): (usize, u32) = out[k];
+                let Some((jr, jw)) = rw[j] else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
         }
         out.push((i, level));
     }

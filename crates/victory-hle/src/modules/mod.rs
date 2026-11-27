@@ -17,6 +17,8 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
@@ -48,6 +50,7 @@ use crate::HleModule;
 pub(crate) fn all() -> Vec<HleModule> {
     let mut all = vec![
         kernel::module(),
+        kernel::sleep_module(),
         xgameruntime::module(),
         gameinput::module(),
         d3d12x::module(),
@@ -72,5 +75,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    #[cfg(windows)]
+    if fidelityfx::enabled() {
+        all.push(fidelityfx::module());
+    }
     all
 }

@@ -32,7 +32,7 @@ use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
-    shaders: Vec<Arc<Shader>>,
+    pub(crate) shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
@@ -47,6 +47,8 @@ pub(crate) struct Pending {
     /// LOCAL: how long draws have waited for it so far, in microseconds
     /// ([`wait_once`]).
     waited_us: AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) calls: AtomicU64,
     /// LOCAL (fxceless a35c557393): the formats its state declares (zeros
     /// without a graphics state), and the same shaders and state for other
     /// formats bound at a draw ([`for_formats`]): a chain, one link per set.
@@ -80,6 +82,8 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_us: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            calls: AtomicU64::new(0),
         }
     }
 

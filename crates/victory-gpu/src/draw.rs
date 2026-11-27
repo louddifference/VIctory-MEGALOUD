@@ -220,6 +220,41 @@ fn windows() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_INDIRECT_RAW=3`: single draws and indexed draws whose record
+/// the CPU can read, with no pending shader writes, and that look sane
+/// run directly without clamping.
+fn raw_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_RAW").is_some_and(|v| v == "3"))
+}
+
+fn record_sane(kind: u32, at: u64) -> Option<bool> {
+    let mut b = [0u8; 20];
+    let n = match kind {
+        1 => 20,
+        10 => 12,
+        _ => 16,
+    };
+    if !crate::host::read_into(at as *const u8, &mut b[..n]) {
+        return None;
+    }
+    let w = |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    if kind == 10 {
+        let (x, y, z) = (w(0), w(1), w(2));
+        return Some(
+            x <= 65_535
+                && y <= 65_535
+                && z <= 65_535
+                && u64::from(x).saturating_mul(u64::from(y)).saturating_mul(u64::from(z)) <= 1 << 24,
+        );
+    }
+    const CAP: u32 = 1 << 24;
+    const START: u32 = 1 << 28;
+    let (count, instances) = (w(0), w(1));
+    let starts = if kind == 1 { w(2).max((w(3) as i32).unsigned_abs()).max(w(4)) } else { w(2).max(w(3)) };
+    Some(count <= CAP && instances <= CAP && u64::from(count) * u64::from(instances) <= 1 << 26 && starts < START)
+}
+
 /// Whether indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=0`: each on its own,
 /// or in windows ([`windows`])).
@@ -348,9 +383,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: crate::turbo::FastMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: crate::turbo::FastMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -1141,6 +1176,29 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// Host work the title does not know of (a PC library recorded onto the
+    /// list) has run: it set its own heaps, root signature and pipeline.
+    pub(crate) fn after_external(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [usize::MAX; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.host_targets = None;
+        if self.targets_set {
+            let handles = std::mem::take(&mut self.target_handles);
+            self.set_targets(list, &handles, self.depth_handle);
+        }
+        if !self.viewports.is_empty() {
+            crate::draw::viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            let rects = std::mem::take(&mut self.scissors);
+            self.set_scissors(list, &rects);
+        }
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -1346,10 +1404,11 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_call(self.pipeline as This);
         let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
             return false;
         };
@@ -1775,7 +1834,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = host.dynamic_slab(1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -1846,7 +1905,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = host.dynamic_slab(1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -2638,9 +2697,9 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -2654,6 +2713,8 @@ impl State {
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_call(self.pipeline as This);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
@@ -3391,7 +3452,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n) else {
+            let Some(first) = host.dynamic_slab(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -3804,8 +3865,8 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
@@ -3880,6 +3941,35 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        if raw_guard()
+            && matches!(kind, DRAW | INDEXED)
+            && max == 1
+            && count.is_none()
+            && !args.writes_pending()
+            && record_sane(kind, arguments) == Some(true)
+        {
+            args.refresh(list, arguments, len);
+            if !self.prepare(list, kind == INDEXED) {
+                why("prepare failed");
+                return false;
+            }
+            self.window = None;
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect raw3 kind {kind} at {arguments:#x}"), false));
+            // SAFETY: an open list with everything set; host copy is kept alive by `list`.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    1,
+                    &args.buffer,
+                    args.offset(arguments),
+                    None::<&ID3D12Resource>,
+                    0,
+                )
+            };
+            self.drew(Some(p));
+            return true;
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {

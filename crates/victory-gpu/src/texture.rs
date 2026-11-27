@@ -516,6 +516,33 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
+/// Optional maximum texture dimension (`VICTORY_TEXTURE_MAX_DIM`, e.g. `1024`
+/// or `2048`; off by default). Large 2D placed textures skip allocating VRAM
+/// tiles and CPU-detiling mip levels above this dimension.
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.max(64))
+    })
+}
+
+/// Lowest mip level of a `width x height` texture with `mips` levels whose
+/// dimensions do not exceed `cap` (always keeps at least the coarsest level).
+pub(crate) fn capped_first_mip(width: u32, height: u32, mips: usize, cap: u32) -> usize {
+    if mips <= 1 {
+        return 0;
+    }
+    let mut level = 0usize;
+    while level + 1 < mips && ((width >> level).max(1) > cap || (height >> level).max(1) > cap) {
+        level += 1;
+    }
+    level
+}
+
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
 /// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
@@ -1133,6 +1160,10 @@ impl Staging {
         if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
             return u32::MAX;
         }
+        let first = match max_dim() {
+            Some(cap) => first.max(capped_first_mip(self.layout.desc.width, self.layout.desc.height, mips.len(), cap) as u64),
+            None => first,
+        };
         let tail = (self.layout.first_tail_mip as usize).min(mips.len());
         let there = |from: u64, to: u64| {
             to > from && to <= limit && committed(self.memory.wrapping_add(from as usize), (to - from) as usize)
@@ -1306,7 +1337,7 @@ impl Staging {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if crate::turbo::is_all_zero(read) {
                     return false;
                 }
                 self.detile(read);
@@ -1444,7 +1475,7 @@ impl Staging {
             u32::MAX
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if crate::turbo::is_all_zero(tiled) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,

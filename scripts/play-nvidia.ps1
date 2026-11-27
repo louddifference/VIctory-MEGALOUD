@@ -22,9 +22,14 @@ param(
     [switch]$SeriesX,
     [switch]$Quality,
     [switch]$RayTracing,
+    [switch]$Telemetry,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [string]$Adapter,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [string]$OptiScaler = '',
+    [ValidateSet('dlss', 'xess', 'fsr31')][string]$Upscaler = 'dlss',
+    [switch]$FrameGen,
+    [string]$FsrDll = '',
     [hashtable]$More = @{},
     [uint32]$WindowsBarMB
 )
@@ -33,9 +38,9 @@ $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_CARD_STEPS = '2'
     VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_INDIRECT_RAW = '3'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'faults'; VICTORY_SKIP_PIPELINES = 'none'
+    VICTORY_THIN = '1'; VICTORY_THIN_THREADS = '6'; VICTORY_WIDE_THREADS = '4'; VICTORY_TURBO_THREADS = '4'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
     # Cheap picture fixes, on in both sets:
     # - Overbright views: without rays the light probes keep the sky's light indoors. The fog is bounded by 1.5 times
     #   the light around, and what the title left by 2 times the estimate (was 4; ambient.rs).
@@ -45,16 +50,18 @@ $settings = @{
     # Wait for new shaders rather than skip their draws (a hitch the first time a place is seen). Each pipeline is
     # waited for at most once (VICTORY_PIPELINE_WAIT_ONCE, on by default): one that takes longer no longer stops the
     # picture in every frame it is in view (pipeline/make.rs).
-    VICTORY_PIPELINE_WAIT_MS = '10000'
+    VICTORY_PIPELINE_WAIT_MS = '5000'
     # NVIDIA caps the shader-visible view heap at 1,000,000: without more dynamic slots thousands of draws a frame
     # are dropped (descriptor/host.rs dynamic_slots).
-    VICTORY_DYNAMIC_SLOTS = '524288'
-    # Half render scale with the title's own upscaler (Series S needs it with a scale below 1; victory-loader hooks.rs).
-    VICTORY_RENDER_SCALE = '0.5'; VICTORY_OWN_UPSCALER = '1'
+    VICTORY_DYNAMIC_SLOTS = '720896'
+    # 720p internal render scale with the title's own upscaler (reduces 540p softness/smear).
+    VICTORY_RENDER_SCALE = '0.6667'; VICTORY_OWN_UPSCALER = '1'; VICTORY_CONSTANT_MARKS = '1'
     # Ray walks end at the root while the structure builder is off (emit/intersect.rs).
     VICTORY_BVH_MISS = '1'
-    # Memory compares on the card instead of the CPU: 11 -> about 22 fps on Series S.
-    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1536'
+    # Memory compares on the card instead of the CPU: 1024 MB fits 8 GB cards without pushing textures over PCIe;
+    # skip redundant landings, keep freed buffers on >=12 GB free RAM, and spin-wait 31/32 Sleep(0) polls.
+    VICTORY_CARD_BUFFERS_MIN_MB = '1'; VICTORY_CARD_BUFFERS_MB = '1024'; VICTORY_LAND_SKIP = '1'; VICTORY_SLEEP_SPIN = '32'; VICTORY_KEEP_FREED = '1'
+    VICTORY_TEXTURE_MAX_DIM = '1024'; VICTORY_SMART_COPY_BACK = '1'; VICTORY_REFRESH_STAMP = '1'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }
@@ -84,6 +91,7 @@ if ($Resolution) {
     $settings.VICTORY_RENDER_SCALE = ([int]$Resolution / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
 }
 if ($Adapter) { $settings.VICTORY_ADAPTER = $Adapter }
+if ($Telemetry) { $settings.VICTORY_TELEMETRY = '1' }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     $settings.VICTORY_WINDOWS_BAR_MB = $WindowsBarMB.ToString([Globalization.CultureInfo]::InvariantCulture)
 } else {
@@ -103,6 +111,12 @@ Write-Host "Series $console, rendering at $([int]($outHeight * $scale))p (render
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Host "No $Exe."; exit 1 }
+if ($OptiScaler -and -not (Test-Path -LiteralPath (Join-Path $OptiScaler 'OptiScaler.dll') -PathType Leaf)) {
+    Write-Host "No OptiScaler.dll in $OptiScaler"; exit 1
+}
+if ($FrameGen -and -not $OptiScaler) {
+    Write-Host "-FrameGen needs -OptiScaler <folder>"; exit 1
+}
 if (-not $NoSmoothMotion) {
     # A copy under the name the NVIDIA App's Smooth Motion profile is set for, refreshed when the build changes.
     $sm = Join-Path (Split-Path $victory) 'victory_sm.exe'
@@ -111,11 +125,87 @@ if (-not $NoSmoothMotion) {
     }
     $victory = $sm
 }
+
+function Set-IniValue([string]$Text, [string]$Section, [string]$Key, [string]$Value) {
+    $lines = $Text -split "`r?`n"
+    $in = $false; $done = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\[(.+)\]\s*$') { $in = ($Matches[1] -eq $Section); continue }
+        if ($in -and -not $done -and $lines[$i] -match ('^' + [regex]::Escape($Key) + '\s*=')) { $lines[$i] = "$Key=$Value"; $done = $true }
+    }
+    if (-not $done) { Write-Warning "OptiScaler.ini: no $Key in [$Section]" }
+    $lines -join "`r`n"
+}
+
+function Initialize-Opti([string]$RunnerExe, [string]$OptiDir, [string]$UpscalerName, [bool]$UseFrameGen) {
+    $to = Join-Path (Split-Path $RunnerExe -Parent) 'opti'
+    New-Item -ItemType Directory -Force $to | Out-Null
+    $stamp = Join-Path $to 'optiscaler.from'
+    $from = (Get-Item (Join-Path $OptiDir 'OptiScaler.dll')).LastWriteTimeUtc.Ticks.ToString() + ' ' + $OptiDir
+    if (-not (Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $from) {
+        Get-ChildItem $OptiDir -File | Where-Object { $_.Extension -in '.dll', '.ini' } | Copy-Item -Destination $to -Force
+        Get-ChildItem $OptiDir -Directory | Where-Object { $_.Name -ne 'Licenses' } | Copy-Item -Destination $to -Recurse -Force
+        Copy-Item (Join-Path $OptiDir 'OptiScaler.dll') (Join-Path $to 'dxgi.dll') -Force
+        Remove-Item (Join-Path $to 'OptiScaler.dll') -Force -ErrorAction SilentlyContinue
+        Set-Content $stamp $from
+    }
+    $ini = Get-Content (Join-Path $OptiDir 'OptiScaler.ini') -Raw
+    $ini = Set-IniValue $ini 'Upscalers' 'Dx12Upscaler' $UpscalerName
+    if ($UseFrameGen) {
+        $ini = Set-IniValue $ini 'FrameGen' 'Enabled' 'true'
+        $ini = Set-IniValue $ini 'FrameGen' 'FGInput' 'upscaler'
+        $ini = Set-IniValue $ini 'FrameGen' 'FGOutput' 'fsrfg'
+        $ini = Set-IniValue $ini 'FSRFG' 'AllowAsync' 'true'
+        $ini = Set-IniValue $ini 'OptiFG' 'DisableHUDFix' 'true'
+    } else {
+        $ini = Set-IniValue $ini 'FrameGen' 'Enabled' 'false'
+    }
+    if ($Telemetry) {
+        $ini = Set-IniValue $ini 'Log' 'LogToFile' 'true'
+    }
+    Set-Content (Join-Path $to 'OptiScaler.ini') $ini -NoNewline
+    $copy = Join-Path $to (Split-Path $RunnerExe -Leaf)
+    if (-not (Test-Path $copy) -or (Get-Item $copy).LastWriteTimeUtc -ne (Get-Item $RunnerExe).LastWriteTimeUtc -or (Get-Item $copy).Length -ne (Get-Item $RunnerExe).Length) {
+        Copy-Item $RunnerExe $copy -Force
+    }
+    $d3d12 = Join-Path (Split-Path $RunnerExe -Parent) 'D3D12'
+    if (Test-Path -LiteralPath $d3d12 -PathType Container) {
+        $toD3d12 = Join-Path $to 'D3D12'
+        New-Item -ItemType Directory -Force $toD3d12 | Out-Null
+        Copy-Item (Join-Path $d3d12 '*') $toD3d12 -Recurse -Force
+    }
+    $copy
+}
+
+$Exe = (Resolve-Path -LiteralPath $Exe).Path
+$gameDir = Split-Path -Parent $Exe
+if ($OptiScaler) {
+    $victory = Initialize-Opti $victory (Resolve-Path $OptiScaler).Path $Upscaler $FrameGen.IsPresent
+    $optiDir = Split-Path -Parent $victory
+    if ($FrameGen -and (Test-Path (Join-Path $optiDir 'amd_fidelityfx_dx12.dll'))) {
+        $FsrDll = Join-Path $optiDir 'amd_fidelityfx_dx12.dll'
+    } elseif (Test-Path (Join-Path $optiDir 'amd_fidelityfx_upscaler_dx12.dll')) {
+        $FsrDll = Join-Path $optiDir 'amd_fidelityfx_upscaler_dx12.dll'
+    } elseif (Test-Path (Join-Path $gameDir 'amd_fidelityfx_upscaler_dx12.dll')) {
+        $FsrDll = Join-Path $gameDir 'amd_fidelityfx_upscaler_dx12.dll'
+    } else {
+        Write-Host "No amd_fidelityfx_dx12.dll or amd_fidelityfx_upscaler_dx12.dll found for OptiScaler."; exit 1
+    }
+} elseif (-not $FsrDll) {
+    $candidate = Join-Path $gameDir 'amd_fidelityfx_upscaler_dx12.dll'
+    if (Test-Path $candidate) { $FsrDll = $candidate }
+}
+if ($FsrDll -and (Test-Path $FsrDll)) {
+    $settings.VICTORY_FSR_DLL = (Resolve-Path $FsrDll).Path
+    $settings.VICTORY_OWN_UPSCALER = '0'
+    if (-not $Resolution -and -not $More.ContainsKey('VICTORY_RENDER_SCALE')) {
+        $settings.Remove('VICTORY_RENDER_SCALE')
+    }
+}
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
-$Exe = (Resolve-Path -LiteralPath $Exe).Path
 $runArgs = @('run', $Exe, '--execute')
 if (-not $SeriesX) { $runArgs += @('--console', 'series-s') }
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here

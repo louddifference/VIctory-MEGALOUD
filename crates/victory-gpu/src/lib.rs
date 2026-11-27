@@ -34,6 +34,8 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -74,6 +76,10 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod smart_back;
+#[cfg(windows)]
+mod stamp;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -81,8 +87,12 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod telemetry;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod turbo;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
