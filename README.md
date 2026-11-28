@@ -31,6 +31,11 @@ It is not affiliated with or endorsed by the title's developer or publisher. Lic
   - PR `#28` (`descriptor.rs`, `descriptor/host.rs`, `draw.rs`) — validates `HostHeap::id()` before releasing dynamic descriptor slots back to a heap.
   - PR `#24` (`descriptor/host.rs`, `host.rs`) — clamps out-of-range raw SRV/UAV buffer views (`VICTORY_RAW_VIEW_CLAMP=1` by default).
   - PR `#30` (`shader_cache.rs`, `emit/lower.rs`, `emit/wave64_tests.rs`) — gives 2D compute thread groups unique wave/console thread IDs (`VICTORY_THREAD_TICKET=1` by default).
+- **Round 3 CPU/Submit Wall Elimination (`PRs #444, #448, #469 Part 2, #498, #501`):**
+  - PR `#448` (`draw.rs`) — densely packs active `HeapRanges` slots and hoists `device_removed()` out of the per-chunk `heap_buffer_pass` loop.
+  - PR `#444` & `#469` (`descriptor/host.rs`) — replaces the `HostHeap::dynamic` `Vec<bool>` scan with a `u64` bitset (`0.1 ms` dynamic slot search) and adds direct CPU descriptor copy (`VICTORY_DESC_MEMCPY=1`).
+  - PR `#498` (`shadow.rs`, `host/send.rs`, `host.rs`) — removes hot-path scratch clones/allocations in `Shadow::relay_merge`, `send::take`, and `Batch::refresh_front`.
+  - PR `#501` (`host/lazy.rs`, `host.rs`, `host/card_steps.rs`) — adds `VICTORY_LAZY_COMPARE_MB=64` and `VICTORY_LAZY_NARROW=1` to compare/track only hot and sweeping pieces of the 174 MB constants heap, cutting `card_steps` planning `9.3–15.1 -> 1.9–3.7 ms`, halving card compares (`~5,580 -> ~2,300–2,544`), and lifting RTX 3070 GPU busy from `59–88%` to `95–98%`.
 - **Tier 1 Memory & Texture Paths:**
   - `detile.rs` (`e5dc2af`, PR #41) — AVX2/SSE2 SIMD fast path for Xbox micro-tile texture detiling (`victory-formats`).
   - `VICTORY_SECTION_MB=2` (`6db4a58`, PR #44, `section_mb.rs`, `xmem.rs`, `inplace.rs`) — splits the 6.1 GiB physical page pool into 2 MiB sections to reduce Windows section-lock contention during streaming. *(PRs #22, #34, and #39 were benchmarked and intentionally omitted after causing a `~9 ms` median slowdown and hitches in `run-31788`.)*
@@ -64,6 +69,9 @@ Measured in `diag` builds (`--features diagnostics`) with Series S profile and O
 | `run-26120` | Upstream `#57/#59/#60/#76` (`96 min`) — *omitted* | `5757.82s` / `55204` | `9.74` / `128.5 ms` / `214 ms` | `10.85` / `99.9 ms` (`97.4 ms` med) | Decayed to `6.32 FPS`, `9.67M` `prepare failed` |
 | `run-36628` | **Track 2 (`PRs #23,#24,#28,#29,#30`, cold cache)** | `563.24s` / `7963` | `14.14` / `70.0 ms` med / `92 ms` | **`14.70 FPS` med (`68.1 ms`, `360–563s`)** | Matched `run-20520` `14.52 FPS` after `3759` cold compiles |
 | `run-6696` | **Track 2 Warm (`min 4–16` in `10 FPS` time-of-day phase)** | `1009.43s` / `10748` | `10.65` / `97.2 ms` med / `128 ms` | `9.90 FPS` (`240–1009s`, `drawn ~95k`) | Matched `run-20520` `min 125–140` (`10.15–10.37 FPS` at `drawn ~105k`) |
+| `run-25376` | Round 3 CPU Pack (`#444, #448, #498`) | `282.85s` / `4125` | `14.23 FPS` med (`t>=90s`) | `14.44 FPS` (`69.25 ms`, `min 1–3`) | Tail hit `8–9 FPS` during NPC combat (`266–283s`) |
+| `run-8608` | **Round 3 + `LAZY_COMPARE=64`, `LAZY_NARROW=1`, `DESC_MEMCPY=1`** | `215.32s` / `3384` | **`14.93 FPS` med (`60–210s`)** | **`14.91 FPS` (`67.1 ms`, `85 ms` p95)** | **`card_steps` `1.9–3.7 ms`, card compares `-54%`** (`15.5–16.3` peak) |
+| `run-4328` | Round 3 + Lazy Repeat (heavy `203k` draw scene) | `146.81s` / `2277` | `12.79 FPS` med (`60–147s`) | `13.03 FPS` (`76.8 ms`, `194k` draws) | **GPU `95–98%` busy** (`1.3–2.8 ms` idle; visuals verified clean) |
 
 - Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
 
