@@ -81,6 +81,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_WATERFALL_SHAPE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
