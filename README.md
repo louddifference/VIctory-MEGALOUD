@@ -25,6 +25,12 @@ It is not affiliated with or endorsed by the title's developer or publisher. Lic
   - `VICTORY_FILES_BUFFERED=1` (`755115e`, `files.rs`) — enables OS file caching on synchronous read-only package opens.
   - `VICTORY_SEND_THREAD=1`, `VICTORY_REFRESH_SET=1`, `VICTORY_TITLE_WRITE_RANGE=1`, `VICTORY_UNDER_PARTS=1` (`e0703c1` / `cdef339`, `host/send_thread.rs`, `host/sets.rs`, `host/lean.rs`, `host.rs`, `shadow.rs`, `watch.rs`) — offloads D3D12 command-list submission onto a dedicated worker thread, deduplicates per-submission refresh sets, narrows title-write range queries, and parallelizes sub-piece shadow compares/copies. *(`VICTORY_PIPELINE_SAMPLER_TABLE` is ported behind its flag with default `'0'` in `scripts\play-nvidia.ps1`: enabling it invalidated cached static-sampler PSOs and regressed settled frame time from `66.3 ms` to `91–99 ms` on RTX 3070.)*
   - Tuned 8 GB / 8-core launcher defaults in `scripts\play-nvidia.ps1`: `VICTORY_ASK_EARLY=2` (background pre-asking of hot 2 MiB write-watch ranges; `+0.85 FPS` and `-11.1 ms` p95 across 22.4 min in `run-32528`), keeping `VICTORY_CARD_BUFFERS_MIN_MB=1` (`2.3 hr` rock-solid in `run-20520`), `VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536`, and `6/4/4` worker threads (`run-25288`). *(Upstream PRs #57, #59, #60, and #76 were A/B tested in `run-26120`, `run-34864`, `run-14328`, and `run-27348` and intentionally omitted after regressing `-0.5` to `-2.3 FPS` and causing multi-hour decay on 8 GB RTX 3070.)*
+- **Track 2 NVIDIA Correctness & Memory Safety Fixes (`trustno1-coder/VIctory-NVIDIA` PRs #23, #24, #28, #29, #30):**
+  - PR `#23` (`bcpack.rs`) — restricts BC7 rotation to modes `4 | 5`.
+  - PR `#29` (`ambient.rs`) — drops magenta/violet/blue probe garbage in ambient lighting raises.
+  - PR `#28` (`descriptor.rs`, `descriptor/host.rs`, `draw.rs`) — validates `HostHeap::id()` before releasing dynamic descriptor slots back to a heap.
+  - PR `#24` (`descriptor/host.rs`, `host.rs`) — clamps out-of-range raw SRV/UAV buffer views (`VICTORY_RAW_VIEW_CLAMP=1` by default).
+  - PR `#30` (`shader_cache.rs`, `emit/lower.rs`, `emit/wave64_tests.rs`) — gives 2D compute thread groups unique wave/console thread IDs (`VICTORY_THREAD_TICKET=1` by default).
 - **Tier 1 Memory & Texture Paths:**
   - `detile.rs` (`e5dc2af`, PR #41) — AVX2/SSE2 SIMD fast path for Xbox micro-tile texture detiling (`victory-formats`).
   - `VICTORY_SECTION_MB=2` (`6db4a58`, PR #44, `section_mb.rs`, `xmem.rs`, `inplace.rs`) — splits the 6.1 GiB physical page pool into 2 MiB sections to reduce Windows section-lock contention during streaming. *(PRs #22, #34, and #39 were benchmarked and intentionally omitted after causing a `~9 ms` median slowdown and hitches in `run-31788`.)*
@@ -56,6 +62,8 @@ Measured in `diag` builds (`--features diagnostics`) with Series S profile and O
 | `run-19480` | `+ VICTORY_CARD_BUFFERS_MIN_MB=0` (short 106s check) | `105.59s` / `1903` | `18.85` / `67.1 ms` / `102 ms` | `14.19` / `71.7 ms` (`67.5 ms` med) | `15.63 FPS` `90–106s` (`15.02` `>=170k` draws) |
 | `run-20520` | **Control (`2.31 hr`, `ASK_EARLY=2`, `MIN_MB=1`, `TARGETS=1536`)** | `8314.13s` / `117309` | `14.17` / `75.9 ms` / `101 ms` | **`14.15` / `71.6 ms` (`68.5 ms` med) / `89 ms`** *(`n=4,022`)* | **`15.11 FPS` (`30–60m`), `14.68 FPS` (`>=170k` draws, `0` failed)** |
 | `run-26120` | Upstream `#57/#59/#60/#76` (`96 min`) — *omitted* | `5757.82s` / `55204` | `9.74` / `128.5 ms` / `214 ms` | `10.85` / `99.9 ms` (`97.4 ms` med) | Decayed to `6.32 FPS`, `9.67M` `prepare failed` |
+| `run-36628` | **Track 2 (`PRs #23,#24,#28,#29,#30`, cold cache)** | `563.24s` / `7963` | `14.14` / `70.0 ms` med / `92 ms` | **`14.70 FPS` med (`68.1 ms`, `360–563s`)** | Matched `run-20520` `14.52 FPS` after `3759` cold compiles |
+| `run-6696` | **Track 2 Warm (`min 4–16` in `10 FPS` time-of-day phase)** | `1009.43s` / `10748` | `10.65` / `97.2 ms` med / `128 ms` | `9.90 FPS` (`240–1009s`, `drawn ~95k`) | Matched `run-20520` `min 125–140` (`10.15–10.37 FPS` at `drawn ~105k`) |
 
 - Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
 
