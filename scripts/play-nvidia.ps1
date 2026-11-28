@@ -69,6 +69,9 @@ $settings = @{
     VICTORY_PIPELINE_SAMPLER_TABLE = '0'; VICTORY_REFRESH_SET = '1'; VICTORY_TITLE_WRITE_RANGE = '1'; VICTORY_UNDER_PARTS = '1'; VICTORY_SEND_THREAD = '1'
     # Round 3 GPU/CPU submit tuning: lazy compare + narrow dependency range on the 174 MB heap (`VICTORY_LAZY_*`), plus direct CPU descriptor copies (`VICTORY_DESC_MEMCPY`).
     VICTORY_LAZY_COMPARE_MB = '64'; VICTORY_LAZY_NARROW = '1'; VICTORY_DESC_MEMCPY = '1'
+    # Wave 4 perf & stability pack: leave out decal defrag (02384a60fda6f2d0) + heat haze (731a39171b568298) in every build,
+    # keep console early depth-stencil tests (`VICTORY_EARLY_DEPTH`), and keep large write-combined shader writes on the card (`VICTORY_WC_NO_BACK`).
+    VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'; VICTORY_EARLY_DEPTH = '1'; VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # Series S presents the interface as a second plane: laid over the game (compose.rs), else black before gameplay.
     VICTORY_COMPOSE = '1'
 }

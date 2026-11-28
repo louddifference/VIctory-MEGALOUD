@@ -36,6 +36,12 @@ It is not affiliated with or endorsed by the title's developer or publisher. Lic
   - PR `#444` & `#469` (`descriptor/host.rs`) — replaces the `HostHeap::dynamic` `Vec<bool>` scan with a `u64` bitset (`0.1 ms` dynamic slot search) and adds direct CPU descriptor copy (`VICTORY_DESC_MEMCPY=1`).
   - PR `#498` (`shadow.rs`, `host/send.rs`, `host.rs`) — removes hot-path scratch clones/allocations in `Shadow::relay_merge`, `send::take`, and `Batch::refresh_front`.
   - PR `#501` (`host/lazy.rs`, `host.rs`, `host/card_steps.rs`) — adds `VICTORY_LAZY_COMPARE_MB=64` and `VICTORY_LAZY_NARROW=1` to compare/track only hot and sweeping pieces of the 174 MB constants heap, cutting `card_steps` planning `9.3–15.1 -> 1.9–3.7 ms`, halving card compares (`~5,580 -> ~2,300–2,544`), and lifting RTX 3070 GPU busy from `59–88%` to `95–98%`.
+- **Wave 4 GPU/Shader Perf & Long-Session Stability Fixes (`196e386` + Wave 4):**
+  - **PR `#458`** (`victory-shader/src/resource.rs`, `shader_cache.rs`) — adds `Tracer::waterfall_shape` fallback proof for single-block console descriptor waterfall loops (`VICTORY_WATERFALL_SHAPE=1` by default).
+  - **`VICTORY_LEAVE_OUT`** (`pipeline.rs`, default `02384a60fda6f2d0,731a39171b568298`) — skips decal heap defragmentation and heat-haze passes in both `diag` and `release` builds.
+  - **`VICTORY_EARLY_DEPTH=1`** (`victory-shader/src/emit/*`, `shader_cache.rs`, `queue.rs`) — preserves console `ForceEarlyDepthStencil` on eligible pixel shaders.
+  - **`VICTORY_WC_NO_BACK=1` / `VICTORY_WC_NO_BACK_MIN_KB=1024`** (`shadow.rs`, `host.rs`, `watch.rs`, `xmem.rs`) — leaves shader writes in large write-combined buffers (`>=1 MiB`) on the GPU card without CPU write-back.
+  - **PR `#58` + Memory/Descriptor Lifetime Fixes** — placed resource/view padding stripping + `1M` cap on ownerless views (`descriptor.rs`, `resource.rs`), split-submit dynamic descriptor slot return (`queue.rs`), aliased texture pinning (`resource.rs`, `object.rs`, `draw.rs`, `ahead.rs`), `ResourceMinLODClamp` preservation (`tiles.rs`), and 21-bit `xmem` physical page recycling (`xmem.rs`, `section_mb.rs`).
 - **Tier 1 Memory & Texture Paths:**
   - `detile.rs` (`e5dc2af`, PR #41) — AVX2/SSE2 SIMD fast path for Xbox micro-tile texture detiling (`victory-formats`).
   - `VICTORY_SECTION_MB=2` (`6db4a58`, PR #44, `section_mb.rs`, `xmem.rs`, `inplace.rs`) — splits the 6.1 GiB physical page pool into 2 MiB sections to reduce Windows section-lock contention during streaming. *(PRs #22, #34, and #39 were benchmarked and intentionally omitted after causing a `~9 ms` median slowdown and hitches in `run-31788`.)*
@@ -72,6 +78,8 @@ Measured in `diag` builds (`--features diagnostics`) with Series S profile and O
 | `run-25376` | Round 3 CPU Pack (`#444, #448, #498`) | `282.85s` / `4125` | `14.23 FPS` med (`t>=90s`) | `14.44 FPS` (`69.25 ms`, `min 1–3`) | Tail hit `8–9 FPS` during NPC combat (`266–283s`) |
 | `run-8608` | **Round 3 + `LAZY_COMPARE=64`, `LAZY_NARROW=1`, `DESC_MEMCPY=1`** | `215.32s` / `3384` | **`14.93 FPS` med (`60–210s`)** | **`14.91 FPS` (`67.1 ms`, `85 ms` p95)** | **`card_steps` `1.9–3.7 ms`, card compares `-54%`** (`15.5–16.3` peak) |
 | `run-4328` | Round 3 + Lazy Repeat (heavy `203k` draw scene) | `146.81s` / `2277` | `12.79 FPS` med (`60–147s`) | `13.03 FPS` (`76.8 ms`, `194k` draws) | **GPU `95–98%` busy** (`1.3–2.8 ms` idle; visuals verified clean) |
+| `run-24144` | PR `#458` (`VICTORY_WATERFALL_SHAPE=1`, cold cache, free roam) | `700.74s` / `11209` | `14.02 FPS` med (`>=60s`) | `12.02–13.72 FPS` (`140k–200k` draws) | `0` shader failures across `3,792` shaders (`1,604` PSOs) |
+| `run-14620` | **PR `#458` + Wave 4 (`LEAVE_OUT`, `EARLY_DEPTH`, `WC_NO_BACK`, `PR #58`)** | `227.2s` / `3571` | **`14.59 FPS` med (all world)** | **`14.64 FPS` med (`68.3 ms`, `84.7 ms` p95 at `215.5k` draws)** | **`14.95 FPS` tail (`15.91` peak), GPU `97–100%` busy, `0` failures** |
 
 - Warmed `release` build (`--release --locked -p victory`, `83,593` known pipelines pre-warmed via `victory.exe warm`) verified stable after `d2dd97d`.
 

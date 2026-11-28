@@ -495,7 +495,7 @@ static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(windows)]
-fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
+fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -506,7 +506,7 @@ fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
             } else {
                 tracing::warn!(
                     hash,
-                    "VICTORY_SKIP_PIPELINES expects 16-digit shader hashes"
+                    "expected 16-digit shader hashes in pipeline skip list"
                 );
                 None
             }
@@ -518,8 +518,13 @@ fn parse_skip_hashes(value: &str) -> std::collections::HashSet<String> {
 fn skip_hashes() -> &'static std::collections::HashSet<String> {
     static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let mut out = std::collections::HashSet::new();
+        for var in ["VICTORY_SKIP_PIPELINES", "VICTORY_LEAVE_OUT"] {
+            if let Ok(value) = std::env::var(var) {
+                out.extend(parse_skip_hashes(&value));
+            }
+        }
+        out
     })
 }
 

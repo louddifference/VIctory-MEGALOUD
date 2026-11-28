@@ -102,15 +102,15 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
         }));
         made += pages;
     }
-    for section in &sections {
-        // For the GPU side's in-place census: only a committed section can be
-        // opened as a host heap.
-        let bytes = (section.pages * PAGE) as u64;
-        victory_gpu::title_memory_section(section.handle as usize, bytes, on_wine());
-    }
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "out of 21-bit physical page numbers",
+        ));
+    };
     let mut number = first;
     for section in &sections {
         for index in 0..section.pages {
@@ -125,6 +125,12 @@ pub(super) fn allocate_physical(n: usize, per: usize) -> std::io::Result<usize> 
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    for section in &sections {
+        // For the GPU side's in-place census: only a committed section can be
+        // opened as a host heap.
+        let bytes = (section.pages * PAGE) as u64;
+        victory_gpu::title_memory_section(section.handle as usize, bytes, on_wine());
+    }
     Ok(first)
 }
 
